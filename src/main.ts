@@ -1,6 +1,7 @@
 import "./styles/console.css";
 import { DJEngine } from "./audio/dj-engine.ts";
 import { KeyboardController } from "./keyboard/controller.ts";
+import { TrackLibrary } from "./tracks/library.ts";
 import { synthesizeBuiltInTracks } from "./tracks/synthesizer.ts";
 import { ConsoleView } from "./ui/console-view.ts";
 
@@ -11,6 +12,7 @@ async function bootstrap(): Promise<void> {
   }
 
   const engine = new DJEngine();
+  const library = new TrackLibrary();
   let interacted = false;
 
   const markInteracted = (): void => {
@@ -21,7 +23,7 @@ async function bootstrap(): Promise<void> {
 
   let keyboardController: KeyboardController | null = null;
 
-  const view = new ConsoleView(root, engine, markInteracted, (toastText) => {
+  const view = new ConsoleView(root, engine, library, markInteracted, (toastText) => {
     keyboardController?.emitAction(toastText);
   });
 
@@ -50,6 +52,8 @@ async function bootstrap(): Promise<void> {
   // Synthesize the two built-in harmonically compatible tracks offline
   try {
     const [trackA, trackB] = await synthesizeBuiltInTracks();
+    library.registerBuiltIn(trackA);
+    library.registerBuiltIn(trackB);
     engine.loadTrack("A", trackA);
     engine.loadTrack("B", trackB);
     view.setTrackWaveform("A", trackA);

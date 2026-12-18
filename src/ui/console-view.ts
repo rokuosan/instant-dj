@@ -1,7 +1,8 @@
 import type { DJEngine } from "../audio/dj-engine.ts";
 import { formatTime } from "../audio/math.ts";
 import { KEY_BINDINGS, type KeyboardHudState } from "../keyboard/index.ts";
-import { loadAudioFile } from "../tracks/file-loader.ts";
+import { AUDIO_ACCEPT_ATTR } from "../tracks/file-loader.ts";
+import type { LibraryEntry, TrackLibrary } from "../tracks/library.ts";
 import type {
   DeckId,
   DeckState,
@@ -14,6 +15,7 @@ import type {
   TransitionStyle,
 } from "../types/dj.ts";
 import { RotaryKnob } from "./knob.ts";
+import { LIBRARY_DRAG_MIME, LibraryPanel } from "./library-panel.ts";
 import { PlatterCanvas } from "./platter-canvas.ts";
 import { SpectrumCanvas, VuMeterCanvas } from "./vu-meter-canvas.ts";
 import { DualWaveformCanvas, OverviewWaveformCanvas } from "./waveform-canvas.ts";
@@ -37,6 +39,7 @@ interface DeckUiRefs {
   readonly loopBtn: HTMLButtonElement;
   readonly loopBeatBtns: ReadonlyMap<LoopBeats, HTMLButtonElement>;
   readonly cuePadBtns: readonly HTMLButtonElement[];
+  readonly cuePadLabels: readonly HTMLElement[];
   readonly cuePadTimes: readonly HTMLElement[];
   readonly fxBtns: ReadonlyMap<FxId, HTMLButtonElement>;
   readonly fxWetKnob: RotaryKnob;
@@ -146,10 +149,12 @@ function createKeycap(code: string, label: string, extraClass = ""): HTMLElement
 export class ConsoleView {
   private readonly root: HTMLElement;
   private readonly engine: DJEngine;
+  private readonly library: TrackLibrary;
   private readonly onInteract: () => void;
   private readonly onActionToast: (text: string) => void;
 
   private readonly dualWaveform: DualWaveformCanvas;
+  private readonly libraryPanel: LibraryPanel;
   private readonly spectrumCanvas: SpectrumCanvas;
   private readonly spectrumBins: Uint8Array<ArrayBuffer>;
   private readonly masterKnob: RotaryKnob;
@@ -175,11 +180,13 @@ export class ConsoleView {
   constructor(
     root: HTMLElement,
     engine: DJEngine,
+    library: TrackLibrary,
     onInteract: () => void,
     onActionToast: (text: string) => void,
   ) {
     this.root = root;
     this.engine = engine;
+    this.library = library;
     this.onInteract = onInteract;
     this.onActionToast = onActionToast;
 
@@ -218,6 +225,15 @@ export class ConsoleView {
       },
     });
 
+    const addMusicBtn = document.createElement("button");
+    addMusicBtn.type = "button";
+    addMusicBtn.className = "btn btn-add-music";
+    addMusicBtn.textContent = "＋ PCから曲を追加";
+    addMusicBtn.title = "PC上の音楽ファイル (MP3 / WAV / FLAC / M4A / OGG など) を選択";
+    addMusicBtn.addEventListener("click", () => {
+      this.libraryPanel.openFilePicker();
+    });
+
     const helpBtn = document.createElement("button");
     helpBtn.type = "button";
     helpBtn.className = "btn btn-ghost help-trigger";
@@ -227,7 +243,7 @@ export class ConsoleView {
 
     const headerRight = document.createElement("div");
     headerRight.className = "header-right";
-    headerRight.append(this.spectrumCanvas.canvas, this.masterKnob.element, helpBtn);
+    headerRight.append(this.spectrumCanvas.canvas, this.masterKnob.element, addMusicBtn, helpBtn);
 
     header.append(brand, this.hudTextEl, headerRight);
 
@@ -267,13 +283,32 @@ export class ConsoleView {
 
     consoleGrid.append(deckARefs.panel, mixerRefs.panel, deckBRefs.panel);
 
+    // --- Music Library / Crate Panel ---
+    this.libraryPanel = new LibraryPanel(this.library, {
+      onLoadToDeck: (entryId, deckId, autoPlay) => {
+        void this.loadLibraryEntryToDeck(entryId, deckId, autoPlay);
+      },
+      onFilesAdded: (added, skippedCount) => {
+        this.announceAddedFiles(added, skippedCount);
+      },
+      onInteract: () => this.interact(),
+    });
+
     // --- Bottom Quick Keybar ---
     const keybar = this.buildQuickKeybar();
 
     // --- Keyboard Guide Modal ---
     this.helpModalEl = this.buildHelpModal();
 
-    shell.append(header, this.statusBannerEl, waveformStage, consoleGrid, keybar, this.helpModalEl);
+    shell.append(
+      header,
+      this.statusBannerEl,
+      waveformStage,
+      consoleGrid,
+      this.libraryPanel.element,
+      keybar,
+      this.helpModalEl,
+    );
     this.root.appendChild(shell);
 
     // Index all keycap elements for instant highlight updates
@@ -337,6 +372,10 @@ export class ConsoleView {
     this.renderDeck("A", snapshot.decks.A);
     this.renderDeck("B", snapshot.decks.B);
     this.renderMixer(snapshot);
+    this.libraryPanel.setActiveDeckTracks(
+      snapshot.decks.A.track?.id ?? null,
+      snapshot.decks.B.track?.id ?? null,
+    );
   }
 
   private renderDeck(id: DeckId, state: DeckState): void {
@@ -369,10 +408,12 @@ export class ConsoleView {
 
     for (let i = 0; i < refs.cuePadBtns.length; i++) {
       const btn = refs.cuePadBtns[i];
+      const labelEl = refs.cuePadLabels[i];
       const timeEl = refs.cuePadTimes[i];
       const cue = state.cues[i];
-      if (btn && timeEl && cue) {
+      if (btn && labelEl && timeEl && cue) {
         btn.style.setProperty("--pad-color", cue.color);
+        labelEl.textContent = cue.label;
         timeEl.textContent = formatTime(cue.time).slice(0, 5);
       }
     }
@@ -458,39 +499,52 @@ export class ConsoleView {
 
     const fileInput = document.createElement("input");
     fileInput.type = "file";
-    fileInput.accept = "audio/*";
+    fileInput.accept = AUDIO_ACCEPT_ATTR;
+    fileInput.multiple = true;
     fileInput.hidden = true;
     fileInput.addEventListener("change", () => {
-      const file = fileInput.files?.[0];
-      if (file) {
-        void this.importTrackFile(id, file);
+      if (fileInput.files && fileInput.files.length > 0) {
+        void this.importTrackFilesForDeck(id, Array.from(fileInput.files));
       }
       fileInput.value = "";
     });
 
     const loadBtn = document.createElement("button");
     loadBtn.type = "button";
-    loadBtn.className = "btn btn-xs btn-ghost";
-    loadBtn.textContent = "LOAD";
-    loadBtn.title = "Load local MP3 / WAV / FLAC / OGG track";
-    loadBtn.addEventListener("click", () => fileInput.click());
+    loadBtn.className = "btn btn-xs btn-load-track";
+    loadBtn.textContent = "曲を選ぶ";
+    loadBtn.title = "PC上の音楽ファイル (MP3 / WAV / FLAC / M4A / OGG など) を読み込む";
+    loadBtn.addEventListener("click", () => {
+      this.interact();
+      fileInput.click();
+    });
 
     header.append(idBadge, trackMeta, keyPill, loadBtn, fileInput);
 
-    // Drag & Drop support on Deck panel
+    // Drag & Drop support (OS audio files or Library Crate rows) on Deck panel
     panel.addEventListener("dragover", (e) => {
-      e.preventDefault();
-      panel.classList.add("is-dragover");
+      const types = e.dataTransfer?.types;
+      if (types?.includes("Files") || types?.includes(LIBRARY_DRAG_MIME)) {
+        e.preventDefault();
+        panel.classList.add("is-dragover");
+      }
     });
-    panel.addEventListener("dragleave", () => {
-      panel.classList.remove("is-dragover");
+    panel.addEventListener("dragleave", (e) => {
+      if (!panel.contains(e.relatedTarget instanceof Node ? e.relatedTarget : null)) {
+        panel.classList.remove("is-dragover");
+      }
     });
     panel.addEventListener("drop", (e) => {
-      e.preventDefault();
       panel.classList.remove("is-dragover");
-      const file = e.dataTransfer?.files[0];
-      if (file) {
-        void this.importTrackFile(id, file);
+      const entryId = e.dataTransfer?.getData(LIBRARY_DRAG_MIME);
+      if (entryId) {
+        e.preventDefault();
+        void this.loadLibraryEntryToDeck(entryId, id, this.libraryPanel.isAutoPlayEnabled());
+        return;
+      }
+      if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+        e.preventDefault();
+        void this.importTrackFilesForDeck(id, Array.from(e.dataTransfer.files));
       }
     });
 
@@ -648,6 +702,7 @@ export class ConsoleView {
     const cueGrid = document.createElement("div");
     cueGrid.className = "cue-grid";
     const cuePadBtns: HTMLButtonElement[] = [];
+    const cuePadLabels: HTMLElement[] = [];
     const cuePadTimes: HTMLElement[] = [];
     const cueSectionNames = ["INTRO", "BUILD", "DROP", "OUTRO"] as const;
 
@@ -679,6 +734,7 @@ export class ConsoleView {
       });
 
       cuePadBtns.push(pad);
+      cuePadLabels.push(labelSpan);
       cuePadTimes.push(timeSpan);
       cueGrid.appendChild(pad);
     }
@@ -874,6 +930,7 @@ export class ConsoleView {
       loopBtn,
       loopBeatBtns,
       cuePadBtns,
+      cuePadLabels,
       cuePadTimes,
       fxBtns,
       fxWetKnob,
@@ -1225,16 +1282,68 @@ export class ConsoleView {
     return backdrop;
   }
 
-  private async importTrackFile(id: DeckId, file: File): Promise<void> {
+  private async importTrackFilesForDeck(id: DeckId, files: readonly File[]): Promise<void> {
     this.interact();
+    const { added, entries, skippedCount } = this.library.addLocalFiles(files);
+    const first = entries[0];
+    if (!first) {
+      this.announceAddedFiles(added, skippedCount);
+      return;
+    }
+    await this.loadLibraryEntryToDeck(first.id, id, this.libraryPanel.isAutoPlayEnabled());
+    if (added.length > 1 || skippedCount > 0) {
+      this.onActionToast(
+        `DECK ${id} · ${first.title} (+${Math.max(0, added.length - 1)}曲をライブラリに追加${skippedCount > 0 ? ` / ${skippedCount}件スキップ` : ""})`,
+      );
+    }
+  }
+
+  private async loadLibraryEntryToDeck(
+    entryId: string,
+    id: DeckId,
+    autoPlay: boolean,
+  ): Promise<void> {
+    this.interact();
+    const entry = this.library.getById(entryId);
+    if (!entry) {
+      return;
+    }
+
+    const panel = this.deckRefs[id].panel;
+    panel.classList.add("is-loading");
+    this.onActionToast(`DECK ${id} · 読み込み中 ${entry.title}…`);
+
+    const snap = this.engine.getSnapshot();
+    const protectedIds = new Set<string>();
+    if (snap.decks.A.track?.id) protectedIds.add(snap.decks.A.track.id);
+    if (snap.decks.B.track?.id) protectedIds.add(snap.decks.B.track.id);
+    protectedIds.add(entryId);
+
     try {
-      this.onActionToast(`LOADING ${file.name}…`);
-      const track = await loadAudioFile(file, this.engine.ctx);
+      const track = await this.library.resolveTrack(entryId, this.engine.ctx, protectedIds);
       this.engine.loadTrack(id, track);
       this.setTrackWaveform(id, track);
-      this.onActionToast(`DECK ${id} · LOADED ${track.metadata.title}`);
+      if (autoPlay) {
+        this.engine.getDeck(id).play();
+      }
+      this.onActionToast(
+        `DECK ${id} · ${track.metadata.title} (${track.metadata.bpm.toFixed(1)} BPM)${autoPlay ? " · PLAY" : ""}`,
+      );
     } catch {
-      this.onActionToast(`FAILED TO DECODE ${file.name}`);
+      this.onActionToast(`DECK ${id} · 読み込み失敗: ${entry.title}`);
+    } finally {
+      panel.classList.remove("is-loading");
+    }
+  }
+
+  private announceAddedFiles(added: readonly LibraryEntry[], skippedCount: number): void {
+    if (added.length > 0) {
+      const extra = skippedCount > 0 ? ` (非対応 ${skippedCount}件スキップ)` : "";
+      this.onActionToast(`LIBRARY · ${added.length}曲を追加しました${extra}`);
+    } else if (skippedCount > 0) {
+      this.onActionToast(`非対応ファイルのためスキップしました (${skippedCount}件)`);
+    } else {
+      this.onActionToast("LIBRARY · 選択した曲はすでに追加済みです");
     }
   }
 

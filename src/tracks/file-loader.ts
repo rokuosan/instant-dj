@@ -1,6 +1,66 @@
 import type { CuePoint, LoadedTrack, TrackMetadata } from "../types/dj.ts";
 import { analyzeWaveform } from "./waveform.ts";
 
+export const AUDIO_ACCEPT_ATTR = "audio/*,.mp3,.wav,.flac,.ogg,.m4a,.aac,.opus,.webm,.aiff,.aif";
+
+export const SUPPORTED_AUDIO_EXTENSIONS: ReadonlySet<string> = new Set([
+  "mp3",
+  "wav",
+  "flac",
+  "ogg",
+  "m4a",
+  "aac",
+  "opus",
+  "webm",
+  "aiff",
+  "aif",
+]);
+
+/**
+ * Extract the lowercase file extension without leading dot, or `""` if none exists.
+ */
+export function extractFileExtension(filename: string): string {
+  const lastDot = filename.lastIndexOf(".");
+  if (lastDot <= 0 || lastDot === filename.length - 1) {
+    return "";
+  }
+  return filename.slice(lastDot + 1).toLowerCase();
+}
+
+/**
+ * Return `true` when the file looks like a playable audio file by MIME type or extension.
+ */
+export function isSupportedAudioFile(file: Pick<File, "name" | "type">): boolean {
+  if (file.type.startsWith("audio/")) {
+    return true;
+  }
+  const ext = extractFileExtension(file.name);
+  return SUPPORTED_AUDIO_EXTENSIONS.has(ext);
+}
+
+/**
+ * Strip only the final extension from a filename while preserving Unicode and casing.
+ */
+export function extractTrackTitle(filename: string): string {
+  const trimmed = filename.trim();
+  const lastDot = trimmed.lastIndexOf(".");
+  const base = lastDot > 0 ? trimmed.slice(0, lastDot).trim() : trimmed;
+  return base || "Local Track";
+}
+
+/**
+ * Format a byte count as a compact human-readable KB or MB string.
+ */
+export function formatFileSize(bytes: number): string {
+  const safeBytes = Math.max(0, Number.isFinite(bytes) ? bytes : 0);
+  const mb = safeBytes / (1024 * 1024);
+  if (mb >= 1) {
+    return `${mb.toFixed(1)} MB`;
+  }
+  const kb = Math.max(1, Math.round(safeBytes / 1024));
+  return `${kb} KB`;
+}
+
 /**
  * Estimate track BPM from onset energy autocorrelation across 90..160 BPM.
  */
@@ -53,21 +113,27 @@ function estimateBpm(buffer: AudioBuffer): number {
 }
 
 /**
- * Decode a user-supplied local audio file (MP3, WAV, FLAC, OGG, M4A) into a playable `LoadedTrack`.
+ * Decode a user-supplied local audio file (MP3, WAV, FLAC, OGG, M4A, etc.) into a playable `LoadedTrack`.
  */
-export async function loadAudioFile(file: File, audioContext: AudioContext): Promise<LoadedTrack> {
+export async function loadAudioFile(
+  file: File,
+  audioContext: AudioContext,
+  overrideId?: string,
+): Promise<LoadedTrack> {
   const arrayBuffer = await file.arrayBuffer();
   const buffer = await audioContext.decodeAudioData(arrayBuffer);
   const waveform = analyzeWaveform(buffer);
   const bpm = estimateBpm(buffer);
 
-  const cleanTitle = file.name.replace(/\.[^/.]+$/, "").toUpperCase();
+  const title = extractTrackTitle(file.name);
+  const ext = extractFileExtension(file.name);
+  const formatLabel = ext ? ext.toUpperCase() : "AUDIO";
   const duration = buffer.duration;
 
   const metadata: TrackMetadata = {
-    id: `local-${Date.now()}-${cleanTitle}`,
-    title: cleanTitle || "LOCAL TRACK",
-    subtitle: "Imported Audio File",
+    id: overrideId ?? `local-${Date.now()}-${title}`,
+    title,
+    subtitle: `${formatLabel} · ${formatFileSize(file.size)}`,
     bpm,
     musicalKey: "—",
     camelot: "—",
