@@ -1,0 +1,23 @@
+{
+  "name": "instant-dj",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vp dev",
+    "build": "vp build",
+    "preview": "vp preview",
+    "fmt": "vp fmt",
+    "fmt:check": "vp fmt --check",
+    "lint": "vp lint",
+    "typecheck": "tsc --noEmit",
+    "check": "vp check && tsc --noEmit",
+    "test": "vp test run",
+    "deploy": "vp build && cf deploy ./dist"
+  },
+  "devDependencies": {
+    "cf": "1.1.0",
+    "typescript": "7.0.2",
+    "vite-plus": "1.8.0"
+  },
+  "packageManager": "bun@1.4.5"
+}
