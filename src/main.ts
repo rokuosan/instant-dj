@@ -14,6 +14,12 @@ async function bootstrap(): Promise<void> {
 
   const engine = new DJEngine();
   const library = new TrackLibrary(createDefaultTrackStorage());
+
+  // Persist user-configured Main Cue, Hot Cues, BPM & Beatgrid changes automatically
+  engine.setOnTrackMarkersChange((trackId, patch) => {
+    library.updateTrackMarkers(trackId, patch);
+  });
+
   let interacted = false;
 
   const markInteracted = (): void => {
@@ -36,7 +42,6 @@ async function bootstrap(): Promise<void> {
     onUserInteract: markInteracted,
   });
 
-  // Start 60fps UI & DSP animation loop immediately
   let lastTimeMs = performance.now();
   const frame = (nowMs: number): void => {
     const dtSeconds = Math.min(0.1, Math.max(0, (nowMs - lastTimeMs) / 1000));
@@ -50,11 +55,12 @@ async function bootstrap(): Promise<void> {
   };
   requestAnimationFrame(frame);
 
-  // Synthesize built-in tracks and restore saved local tracks from IndexedDB in parallel
+  // Synthesize built-in tracks, initialize sampler FX, and restore saved tracks in parallel
   try {
     const [[trackA, trackB], restoredCount] = await Promise.all([
       synthesizeBuiltInTracks(),
       library.hydrateFromStorage(),
+      engine.sampler.init(),
     ]);
     library.registerBuiltIn(trackA);
     library.registerBuiltIn(trackB);
@@ -69,7 +75,7 @@ async function bootstrap(): Promise<void> {
         : "TRACKS READY · Q PLAY A · P PLAY B · SPACE AUTO MIX",
     );
   } catch (err) {
-    console.error("Failed to synthesize built-in tracks:", err);
+    console.error("Failed to initialize audio assets:", err);
     keyboardController.emitAction("TRACK SYNTHESIS ERROR — DROP LOCAL AUDIO FILES");
   }
 }

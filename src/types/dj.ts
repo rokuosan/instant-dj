@@ -8,7 +8,11 @@ export type CrossfaderCurve = "smooth" | "cut";
 
 export type TransitionStyle = "blend" | "filter" | "echo" | "bass-swap";
 
-export type LoopBeats = 0.5 | 1 | 2 | 4 | 8;
+export type LoopBeats = 0.25 | 0.5 | 1 | 2 | 4 | 8 | 16;
+
+export type PitchRange = 8 | 16 | 50;
+
+export type SamplerPadId = "airhorn" | "siren" | "impact" | "riser";
 
 export type EchoDivision = 0.25 | 0.5 | 0.75 | 1;
 
@@ -17,6 +21,14 @@ export interface CuePoint {
   readonly time: number;
   readonly label: string;
   readonly color: string;
+}
+
+export interface TrackMarkerPatch {
+  readonly bpm?: number;
+  readonly duration?: number;
+  readonly beatOffset?: number;
+  readonly mainCueTime?: number;
+  readonly cues?: readonly (CuePoint | null)[];
 }
 
 export interface WaveformData {
@@ -43,7 +55,8 @@ export interface LoadedTrack {
   readonly metadata: TrackMetadata;
   readonly buffer: AudioBuffer;
   readonly waveform: WaveformData;
-  readonly defaultCues: readonly CuePoint[];
+  readonly defaultCues: readonly (CuePoint | null)[];
+  readonly mainCueTime?: number;
 }
 
 export interface FxState {
@@ -59,7 +72,10 @@ export interface DeckState {
   readonly duration: number;
   readonly baseBpm: number;
   readonly effectiveBpm: number;
+  readonly beatOffset: number;
   readonly pitchPercent: number;
+  readonly pitchRange: PitchRange;
+  readonly trimDb: number;
   readonly volume: number;
   readonly eq: Record<EqBand, number>;
   readonly eqKill: Record<EqBand, boolean>;
@@ -69,7 +85,14 @@ export interface DeckState {
   readonly loopBeats: LoopBeats;
   readonly loopStart: number;
   readonly loopEnd: number;
-  readonly cues: readonly CuePoint[];
+  readonly manualLoopIn: number | null;
+  readonly mainCueTime: number;
+  readonly cues: readonly (CuePoint | null)[];
+  readonly quantize: boolean;
+  readonly slipActive: boolean;
+  readonly slipPosition: number;
+  readonly braking: boolean;
+  readonly pfl: boolean;
   readonly synced: boolean;
   readonly levelL: number;
   readonly levelR: number;
@@ -94,6 +117,11 @@ export interface MixerState {
   readonly crossfader: number;
   readonly curve: CrossfaderCurve;
   readonly masterVolume: number;
+  readonly cueMix: number;
+  readonly splitCue: boolean;
+  readonly samplerVolume: number;
+  readonly recording: boolean;
+  readonly recordingSeconds: number;
   readonly transitionStyle: TransitionStyle;
   readonly transitionBeats: 4 | 8 | 16;
   readonly autoTransition: AutoTransitionState;

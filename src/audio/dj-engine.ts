@@ -5,9 +5,10 @@ import type {
   EngineSnapshot,
   LoadedTrack,
   MixerState,
+  SamplerPadId,
   TransitionStyle,
 } from "../types/dj.ts";
-import { DeckEngine } from "./deck-engine.ts";
+import { DeckEngine, type MarkersChangeListener } from "./deck-engine.ts";
 import { createReverbImpulseResponse } from "./effects.ts";
 import {
   clamp,
@@ -15,6 +16,8 @@ import {
   computePhaseAlignedPosition,
   computeSyncPitchPercent,
 } from "./math.ts";
+import { MixRecorder } from "./recorder.ts";
+import { SamplerEngine } from "./sampler.ts";
 
 const TRANSITION_STYLES: readonly TransitionStyle[] = ["blend", "filter", "echo", "bass-swap"];
 const TRANSITION_BEATS: readonly (4 | 8 | 16)[] = [4, 8, 16];
@@ -22,21 +25,32 @@ const TRANSITION_BEATS: readonly (4 | 8 | 16)[] = [4, 8, 16];
 export type EngineListener = (snapshot: EngineSnapshot) => void;
 
 /**
- * Top-level DJ Console Engine owning AudioContext, both Decks, Master Limiter, Sync, and Auto-Transition.
+ * Top-level DJ Console Engine owning AudioContext, both Decks, Master Limiter,
+ * PFL/Split-Cue Headphone Bus, 4-Pad Sampler, Mix Recorder, Sync, and Auto-Transition.
  */
 export class DJEngine {
   public readonly ctx: AudioContext;
+  public readonly sampler: SamplerEngine;
+  public readonly recorder: MixRecorder;
+
   private readonly decks: Record<DeckId, DeckEngine>;
   private readonly masterGain: GainNode;
+  private readonly masterNormalGain: GainNode;
+  private readonly pflNormalGain: GainNode;
+  private readonly splitMasterMonoGain: GainNode;
+  private readonly splitPflMonoGain: GainNode;
+  private readonly pflDeckGains: Record<DeckId, GainNode>;
   private readonly masterAnalyserL: AnalyserNode;
   private readonly masterAnalyserR: AnalyserNode;
   private readonly masterSpectrumAnalyser: AnalyserNode;
   private readonly meterBufL: Float32Array<ArrayBuffer>;
   private readonly meterBufR: Float32Array<ArrayBuffer>;
 
-  private crossfader = -1; // Start ready on Deck A!
+  private crossfader = -1; // Start ready on Deck A
   private curve: CrossfaderCurve = "smooth";
   private masterVolume = 0.9;
+  private cueMix = 0.5;
+  private splitCue = false;
   private transitionStyle: TransitionStyle = "bass-swap";
   private transitionBeats: 4 | 8 | 16 = 8;
   private autoTransition: AutoTransitionState = { status: "idle" };
@@ -57,10 +71,14 @@ export class DJEngine {
     const deckB = new DeckEngine("B", this.ctx, reverbIr, initialGains.gainB);
     this.decks = { A: deckA, B: deckB };
 
-    // Master Sum -> Master Gain -> Peak Limiter -> Spectrum & Stereo Meters -> Speakers
+    this.sampler = new SamplerEngine(this.ctx);
+    this.recorder = new MixRecorder(this.ctx);
+
+    // Master Sum -> Master Gain -> Peak Limiter -> Spectrum + Recorder + Stereo Monitor Bus
     const masterSum = this.ctx.createGain();
     deckA.output.connect(masterSum);
     deckB.output.connect(masterSum);
+    this.sampler.output.connect(masterSum);
 
     this.masterGain = this.ctx.createGain();
     this.masterGain.gain.value = this.masterVolume;
@@ -87,13 +105,49 @@ export class DJEngine {
     masterSum.connect(this.masterGain);
     this.masterGain.connect(limiter);
     limiter.connect(this.masterSpectrumAnalyser);
-    this.masterSpectrumAnalyser.connect(this.ctx.destination);
+    limiter.connect(this.recorder.destination);
 
     limiter.connect(splitter);
     splitter.connect(this.masterAnalyserL, 0);
     splitter.connect(this.masterAnalyserR, 1);
 
+    // Pre-fader PFL cue bus
+    const pflSum = this.ctx.createGain();
+    const pflGainA = this.ctx.createGain();
+    const pflGainB = this.ctx.createGain();
+    pflGainA.gain.value = 0;
+    pflGainB.gain.value = 0;
+    this.pflDeckGains = { A: pflGainA, B: pflGainB };
+    deckA.pflOutput.connect(pflGainA);
+    deckB.pflOutput.connect(pflGainB);
+    pflGainA.connect(pflSum);
+    pflGainB.connect(pflSum);
+
+    // Normal stereo output (Master blended with optional PFL preview)
+    this.masterNormalGain = this.ctx.createGain();
+    this.pflNormalGain = this.ctx.createGain();
+    this.masterSpectrumAnalyser.connect(this.masterNormalGain);
+    pflSum.connect(this.pflNormalGain);
+    this.masterNormalGain.connect(this.ctx.destination);
+    this.pflNormalGain.connect(this.ctx.destination);
+
+    // Split-Cue stereo output (PFL mono -> Left, Master mono -> Right)
+    const merger = this.ctx.createChannelMerger(2);
+    this.splitPflMonoGain = this.ctx.createGain();
+    this.splitMasterMonoGain = this.ctx.createGain();
+    pflSum.connect(this.splitPflMonoGain);
+    this.masterSpectrumAnalyser.connect(this.splitMasterMonoGain);
+    this.splitPflMonoGain.connect(merger, 0, 0);
+    this.splitMasterMonoGain.connect(merger, 0, 1);
+    merger.connect(this.ctx.destination);
+
+    this.applyMonitoringRouting();
     this.audioReady = this.ctx.state === "running";
+  }
+
+  public setOnTrackMarkersChange(listener: MarkersChangeListener): void {
+    this.decks.A.onMarkersChange = listener;
+    this.decks.B.onMarkersChange = listener;
   }
 
   public async ensureResumed(): Promise<void> {
@@ -146,6 +200,35 @@ export class DJEngine {
     this.masterGain.gain.setTargetAtTime(this.masterVolume, this.ctx.currentTime, 0.015);
   }
 
+  public toggleDeckPfl(id: DeckId): boolean {
+    const active = this.decks[id].togglePfl();
+    this.applyMonitoringRouting();
+    return active;
+  }
+
+  public setCueMix(value: number): void {
+    this.cueMix = clamp(value, 0, 1);
+    this.applyMonitoringRouting();
+  }
+
+  public toggleSplitCue(): boolean {
+    this.splitCue = !this.splitCue;
+    this.applyMonitoringRouting();
+    return this.splitCue;
+  }
+
+  public triggerSampler(pad: SamplerPadId): boolean {
+    return this.sampler.trigger(pad);
+  }
+
+  public setSamplerVolume(volume: number): void {
+    this.sampler.setVolume(volume);
+  }
+
+  public toggleRecording(): boolean {
+    return this.recorder.toggle();
+  }
+
   public setTransitionStyle(style: TransitionStyle): void {
     this.transitionStyle = style;
   }
@@ -177,14 +260,18 @@ export class DJEngine {
     const otherDeck = this.decks[otherId];
 
     const targetBpm = otherDeck.getEffectiveBpm();
-    const newPitch = computeSyncPitchPercent(targetDeck.getBaseBpm(), targetBpm);
+    const newPitch = computeSyncPitchPercent(
+      targetDeck.getBaseBpm(),
+      targetBpm,
+      targetDeck.getPitchRange(),
+    );
     targetDeck.setPitchPercent(newPitch, true);
 
     const targetSnap = targetDeck.getSnapshot();
     const otherSnap = otherDeck.getSnapshot();
     if (targetSnap.playing && otherSnap.playing && otherSnap.track && targetSnap.track) {
       const otherBeatDur = 60 / otherSnap.effectiveBpm;
-      const targetPhase = ((otherSnap.position - otherSnap.track.beatOffset) / otherBeatDur) % 1;
+      const targetPhase = ((otherSnap.position - otherSnap.beatOffset) / otherBeatDur) % 1;
       const targetBeatDur = 60 / targetDeck.getEffectiveBpm();
       const alignedPos = computePhaseAlignedPosition(
         targetSnap.position,
@@ -225,14 +312,16 @@ export class DJEngine {
     const fromDeck = this.decks[from];
     const toDeck = this.decks[to];
 
-    // Ensure outgoing deck is audible if neither is playing
     if (!fromDeck.getSnapshot().playing && !toDeck.getSnapshot().playing) {
       fromDeck.play();
     }
 
-    // Sync incoming deck BPM to outgoing deck, align phase & start it cleanly
     const masterBpm = Math.max(60, fromDeck.getEffectiveBpm());
-    const syncPitch = computeSyncPitchPercent(toDeck.getBaseBpm(), masterBpm);
+    const syncPitch = computeSyncPitchPercent(
+      toDeck.getBaseBpm(),
+      masterBpm,
+      toDeck.getPitchRange(),
+    );
     toDeck.setPitchPercent(syncPitch, true);
 
     const fromSnap = fromDeck.getSnapshot();
@@ -242,7 +331,7 @@ export class DJEngine {
     }
     if (fromSnap.playing && fromSnap.track && toSnap.track) {
       const fromBeatDur = 60 / masterBpm;
-      const fromPhase = ((fromSnap.position - fromSnap.track.beatOffset) / fromBeatDur) % 1;
+      const fromPhase = ((fromSnap.position - fromSnap.beatOffset) / fromBeatDur) % 1;
       const toBeatDur = 60 / toDeck.getEffectiveBpm();
       const aligned = computePhaseAlignedPosition(
         toDeck.getCurrentPosition(),
@@ -257,7 +346,6 @@ export class DJEngine {
     this.bassSwapped = false;
     this.echoTailTriggered = false;
 
-    // Initial style setup
     switch (this.transitionStyle) {
       case "blend":
         break;
@@ -343,6 +431,11 @@ export class DJEngine {
       crossfader: this.crossfader,
       curve: this.curve,
       masterVolume: this.masterVolume,
+      cueMix: this.cueMix,
+      splitCue: this.splitCue,
+      samplerVolume: this.sampler.getVolume(),
+      recording: this.recorder.isRecording(),
+      recordingSeconds: this.recorder.getElapsedSeconds(),
       transitionStyle: this.transitionStyle,
       transitionBeats: this.transitionBeats,
       autoTransition: this.autoTransition,
@@ -370,7 +463,39 @@ export class DJEngine {
   public dispose(): void {
     this.decks.A.dispose();
     this.decks.B.dispose();
+    this.recorder.stop();
     void this.ctx.close();
+  }
+
+  private applyMonitoringRouting(): void {
+    const now = this.ctx.currentTime;
+    const tc = 0.018;
+    const pflA = this.decks.A.getSnapshot().pfl;
+    const pflB = this.decks.B.getSnapshot().pfl;
+    const anyPfl = pflA || pflB;
+
+    this.pflDeckGains.A.gain.setTargetAtTime(pflA ? 1 : 0, now, tc);
+    this.pflDeckGains.B.gain.setTargetAtTime(pflB ? 1 : 0, now, tc);
+
+    if (this.splitCue) {
+      this.masterNormalGain.gain.setTargetAtTime(0, now, tc);
+      this.pflNormalGain.gain.setTargetAtTime(0, now, tc);
+      this.splitPflMonoGain.gain.setTargetAtTime(anyPfl ? 0.85 : 0, now, tc);
+      this.splitMasterMonoGain.gain.setTargetAtTime(0.85, now, tc);
+      return;
+    }
+
+    this.splitPflMonoGain.gain.setTargetAtTime(0, now, tc);
+    this.splitMasterMonoGain.gain.setTargetAtTime(0, now, tc);
+
+    if (!anyPfl) {
+      this.masterNormalGain.gain.setTargetAtTime(1, now, tc);
+      this.pflNormalGain.gain.setTargetAtTime(0, now, tc);
+    } else {
+      // Cue/Master blend when PFL is engaged in normal headphone/speaker monitoring
+      this.masterNormalGain.gain.setTargetAtTime(1 - this.cueMix * 0.85, now, tc);
+      this.pflNormalGain.gain.setTargetAtTime(this.cueMix * 0.9, now, tc);
+    }
   }
 
   private advanceAutoTransition(dtSeconds: number): void {
@@ -380,13 +505,12 @@ export class DJEngine {
 
     const nextElapsed = this.autoTransition.elapsedSeconds + dtSeconds;
     const progress = clamp(nextElapsed / Math.max(0.1, this.autoTransition.durationSeconds), 0, 1);
-    const eased = progress * progress * (3 - 2 * progress); // Smoothstep S-curve
+    const eased = progress * progress * (3 - 2 * progress);
 
     const { from, to, style, startCrossfader, targetCrossfader } = this.autoTransition;
     const fromDeck = this.decks[from];
     const toDeck = this.decks[to];
 
-    // Move crossfader
     const nextXf = startCrossfader + (targetCrossfader - startCrossfader) * eased;
     this.setCrossfader(nextXf, false);
 
@@ -413,7 +537,6 @@ export class DJEngine {
     }
 
     if (progress >= 1) {
-      // Cleanly finalize & restore channel strips
       switch (style) {
         case "blend":
           break;

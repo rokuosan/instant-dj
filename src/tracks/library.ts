@@ -1,4 +1,4 @@
-import type { LoadedTrack } from "../types/dj.ts";
+import type { CuePoint, LoadedTrack, TrackMarkerPatch } from "../types/dj.ts";
 import {
   extractFileExtension,
   extractTrackTitle,
@@ -32,6 +32,9 @@ export interface LocalLibraryEntry {
   readonly saved: boolean;
   readonly bpm: number | null;
   readonly duration: number | null;
+  readonly beatOffset: number;
+  readonly mainCueTime: number;
+  readonly cues: readonly (CuePoint | null)[];
   readonly camelot: string;
   readonly decoded: LoadedTrack | null;
   readonly status: LocalTrackStatus;
@@ -134,6 +137,9 @@ export class TrackLibrary {
           saved: true,
           bpm: rec.bpm,
           duration: rec.duration,
+          beatOffset: rec.beatOffset,
+          mainCueTime: rec.mainCueTime,
+          cues: rec.cues.map((c) => (c ? { ...c } : null)),
           camelot: "—",
           decoded: null,
           status: "ready",
@@ -195,6 +201,9 @@ export class TrackLibrary {
         saved: false,
         bpm: null,
         duration: null,
+        beatOffset: 0,
+        mainCueTime: 0,
+        cues: [null, null, null, null],
         camelot: "—",
         decoded: null,
         status: "ready",
@@ -213,6 +222,79 @@ export class TrackLibrary {
 
     const persistPromise = this.persistEntries(added, baseTime);
     return { added, entries: matched, skippedCount, persistPromise };
+  }
+
+  public updateTrackMarkers(id: string, patch: TrackMarkerPatch): void {
+    const idx = this.entries.findIndex((e) => e.id === id);
+    const entry = idx >= 0 ? this.entries[idx] : undefined;
+    if (!entry) {
+      return;
+    }
+
+    if (entry.kind === "builtin") {
+      const updatedTrack: LoadedTrack = {
+        ...entry.track,
+        metadata: {
+          ...entry.track.metadata,
+          bpm: patch.bpm ?? entry.track.metadata.bpm,
+          beatOffset: patch.beatOffset ?? entry.track.metadata.beatOffset,
+        },
+        mainCueTime: patch.mainCueTime ?? entry.track.mainCueTime ?? 0,
+        defaultCues: patch.cues
+          ? patch.cues.map((c) => (c ? { ...c } : null))
+          : entry.track.defaultCues,
+      };
+      this.entries[idx] = {
+        ...entry,
+        bpm: updatedTrack.metadata.bpm,
+        track: updatedTrack,
+      };
+      this.notify();
+      return;
+    }
+
+    const nextCues = patch.cues ? patch.cues.map((c) => (c ? { ...c } : null)) : entry.cues;
+    const nextBpm = patch.bpm ?? entry.bpm;
+    const nextDuration = patch.duration ?? entry.duration;
+    const nextBeatOffset = patch.beatOffset ?? entry.beatOffset;
+    const nextMainCue = patch.mainCueTime ?? entry.mainCueTime;
+
+    const updatedDecoded: LoadedTrack | null = entry.decoded
+      ? {
+          ...entry.decoded,
+          metadata: {
+            ...entry.decoded.metadata,
+            bpm: nextBpm ?? entry.decoded.metadata.bpm,
+            duration: nextDuration ?? entry.decoded.metadata.duration,
+            beatOffset: nextBeatOffset,
+          },
+          mainCueTime: nextMainCue,
+          defaultCues: nextCues,
+        }
+      : null;
+
+    this.entries[idx] = {
+      ...entry,
+      bpm: nextBpm,
+      duration: nextDuration,
+      beatOffset: nextBeatOffset,
+      mainCueTime: nextMainCue,
+      cues: nextCues,
+      decoded: updatedDecoded,
+    };
+    this.notify();
+
+    if (this.storage) {
+      void this.storage
+        .updateMetadata(id, {
+          bpm: patch.bpm,
+          duration: patch.duration,
+          beatOffset: patch.beatOffset,
+          mainCueTime: patch.mainCueTime,
+          cues: patch.cues,
+        })
+        .catch(() => undefined);
+    }
   }
 
   public removeLocalEntry(id: string): boolean {
@@ -317,11 +399,19 @@ export class TrackLibrary {
     }));
 
     try {
-      const loaded = await loadAudioFile(entry.file, audioContext, entry.id);
+      const loaded = await loadAudioFile(entry.file, audioContext, entry.id, {
+        bpm: entry.bpm ?? undefined,
+        beatOffset: entry.beatOffset,
+        mainCueTime: entry.mainCueTime,
+        cues: entry.cues,
+      });
       this.replaceLocalEntry(id, (cur) => ({
         ...cur,
         bpm: loaded.metadata.bpm,
         duration: loaded.metadata.duration,
+        beatOffset: loaded.metadata.beatOffset,
+        mainCueTime: loaded.mainCueTime ?? 0,
+        cues: loaded.defaultCues.map((c) => (c ? { ...c } : null)),
         decoded: loaded,
         status: "ready",
         errorMessage: null,
@@ -334,6 +424,9 @@ export class TrackLibrary {
           .updateMetadata(id, {
             bpm: loaded.metadata.bpm,
             duration: loaded.metadata.duration,
+            beatOffset: loaded.metadata.beatOffset,
+            mainCueTime: loaded.mainCueTime ?? 0,
+            cues: loaded.defaultCues,
           })
           .catch(() => undefined);
       }
@@ -384,13 +477,15 @@ export class TrackLibrary {
         format: entry.format,
         bpm: entry.bpm,
         duration: entry.duration,
+        beatOffset: entry.beatOffset,
+        mainCueTime: entry.mainCueTime,
+        cues: entry.cues.map((c) => (c ? { ...c } : null)),
         savedAt: baseTime + i,
         blob: entry.file,
       };
 
       try {
         await this.storage.put(record);
-        // Only mark saved if the entry wasn't removed while persisting
         if (this.entries.some((e) => e.id === entry.id)) {
           this.replaceLocalEntry(entry.id, (cur) => ({ ...cur, saved: true }));
           savedCount++;

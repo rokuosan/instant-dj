@@ -1,5 +1,7 @@
 import type { CrossfaderCurve, EchoDivision, LoopBeats } from "../types/dj.ts";
 
+const LOOP_BEAT_LADDER: readonly LoopBeats[] = [0.25, 0.5, 1, 2, 4, 8, 16];
+
 /**
  * Clamp a numeric value into `[min, max]`.
  */
@@ -8,6 +10,14 @@ export function clamp(value: number, min: number, max: number): number {
     return min;
   }
   return Math.min(max, Math.max(min, value));
+}
+
+/**
+ * Convert decibels to linear amplitude gain, clamped to `[-48, +18] dB`.
+ */
+export function dbToLinearGain(db: number): number {
+  const safeDb = clamp(db, -48, 18);
+  return Math.pow(10, safeDb / 20);
 }
 
 /**
@@ -110,12 +120,16 @@ export function computeEchoDelaySeconds(effectiveBpm: number, division: EchoDivi
 /**
  * Compute the pitch percentage required for `sourceBaseBpm` to match `targetEffectiveBpm`.
  */
-export function computeSyncPitchPercent(sourceBaseBpm: number, targetEffectiveBpm: number): number {
+export function computeSyncPitchPercent(
+  sourceBaseBpm: number,
+  targetEffectiveBpm: number,
+  maxRange = 12,
+): number {
   if (sourceBaseBpm <= 0 || targetEffectiveBpm <= 0) {
     return 0;
   }
   const percent = (targetEffectiveBpm / sourceBaseBpm - 1) * 100;
-  return clamp(percent, -12, 12);
+  return clamp(percent, -maxRange, maxRange);
 }
 
 /**
@@ -143,6 +157,101 @@ export function computePhaseAlignedPosition(
 
   const nextPos = currentPos + phaseDelta * sourceBeatDur;
   return ((nextPos % duration) + duration) % duration;
+}
+
+/**
+ * Quantize `position` to the nearest beatgrid boundary within `[0, duration]`.
+ */
+export function quantizeToBeat(
+  position: number,
+  bpm: number,
+  beatOffset: number,
+  duration: number,
+): number {
+  if (duration <= 0) {
+    return 0;
+  }
+  const safeBpm = Math.max(40, bpm);
+  const beatDur = 60 / safeBpm;
+  const nearestBeat = Math.round((position - beatOffset) / beatDur);
+  const snapped = beatOffset + nearestBeat * beatDur;
+  return clamp(snapped, 0, Math.max(0, duration - 0.01));
+}
+
+/**
+ * Jump forward or backward by `beats`, wrapping cleanly inside `[0, duration)`.
+ */
+export function computeBeatJumpPosition(
+  position: number,
+  beats: number,
+  bpm: number,
+  duration: number,
+): number {
+  if (duration <= 0) {
+    return 0;
+  }
+  const safeBpm = Math.max(40, bpm);
+  const beatDur = 60 / safeBpm;
+  const target = position + beats * beatDur;
+  return ((target % duration) + duration) % duration;
+}
+
+/**
+ * Estimate BPM from tap timestamps in milliseconds (requires at least 2 valid intervals).
+ */
+export function computeTapBpm(timestampsMs: readonly number[]): number | null {
+  if (timestampsMs.length < 3) {
+    return null;
+  }
+
+  const intervals: number[] = [];
+  for (let i = 1; i < timestampsMs.length; i++) {
+    const prev = timestampsMs[i - 1];
+    const curr = timestampsMs[i];
+    if (prev === undefined || curr === undefined) {
+      continue;
+    }
+    const delta = curr - prev;
+    if (delta > 250 && delta <= 2000) {
+      intervals.push(delta);
+    }
+  }
+
+  if (intervals.length < 2) {
+    return null;
+  }
+
+  intervals.sort((a, b) => a - b);
+  const mid = Math.floor(intervals.length / 2);
+  const medianMs =
+    intervals.length % 2 === 1
+      ? (intervals[mid] ?? 500)
+      : ((intervals[mid - 1] ?? 500) + (intervals[mid] ?? 500)) * 0.5;
+
+  const bpm = 60000 / Math.max(250, medianMs);
+  return Math.round(clamp(bpm, 60, 200) * 10) / 10;
+}
+
+/**
+ * Halve the active loop length along the DJ beat ladder (`0.25..16`).
+ */
+export function halveLoopBeats(beats: LoopBeats): LoopBeats {
+  const idx = LOOP_BEAT_LADDER.indexOf(beats);
+  if (idx <= 0) {
+    return LOOP_BEAT_LADDER[0] ?? 0.25;
+  }
+  return LOOP_BEAT_LADDER[idx - 1] ?? 0.25;
+}
+
+/**
+ * Double the active loop length along the DJ beat ladder (`0.25..16`).
+ */
+export function doubleLoopBeats(beats: LoopBeats): LoopBeats {
+  const idx = LOOP_BEAT_LADDER.indexOf(beats);
+  if (idx < 0 || idx >= LOOP_BEAT_LADDER.length - 1) {
+    return LOOP_BEAT_LADDER[LOOP_BEAT_LADDER.length - 1] ?? 16;
+  }
+  return LOOP_BEAT_LADDER[idx + 1] ?? 16;
 }
 
 /**

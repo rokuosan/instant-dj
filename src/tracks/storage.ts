@@ -1,3 +1,5 @@
+import type { CuePoint, TrackMarkerPatch } from "../types/dj.ts";
+
 export interface PersistedTrackRecord {
   readonly id: string;
   readonly fingerprint: string;
@@ -9,6 +11,9 @@ export interface PersistedTrackRecord {
   readonly format: string;
   readonly bpm: number | null;
   readonly duration: number | null;
+  readonly beatOffset: number;
+  readonly mainCueTime: number;
+  readonly cues: readonly (CuePoint | null)[];
   readonly savedAt: number;
   readonly blob: Blob;
 }
@@ -16,7 +21,7 @@ export interface PersistedTrackRecord {
 export interface TrackStorage {
   list(): Promise<readonly PersistedTrackRecord[]>;
   put(record: PersistedTrackRecord): Promise<void>;
-  updateMetadata(id: string, patch: { bpm: number; duration: number }): Promise<void>;
+  updateMetadata(id: string, patch: TrackMarkerPatch): Promise<void>;
   delete(id: string): Promise<void>;
   clear(): Promise<void>;
 }
@@ -24,6 +29,40 @@ export interface TrackStorage {
 const DB_NAME = "instant-dj-db";
 const DB_VERSION = 1;
 const STORE_NAME = "tracks";
+
+function parseCueSlot(raw: unknown, expectedIndex: 0 | 1 | 2 | 3): CuePoint | null {
+  if (raw === null || raw === undefined || typeof raw !== "object") {
+    return null;
+  }
+  const c = raw as Record<string, unknown>;
+  if (
+    typeof c.time !== "number" ||
+    !Number.isFinite(c.time) ||
+    c.time < 0 ||
+    typeof c.label !== "string" ||
+    typeof c.color !== "string"
+  ) {
+    return null;
+  }
+  return {
+    index: expectedIndex,
+    time: c.time,
+    label: c.label,
+    color: c.color,
+  };
+}
+
+function parseCueSlots(raw: unknown): readonly (CuePoint | null)[] {
+  if (!Array.isArray(raw)) {
+    return [null, null, null, null];
+  }
+  return [
+    parseCueSlot(raw[0], 0),
+    parseCueSlot(raw[1], 1),
+    parseCueSlot(raw[2], 2),
+    parseCueSlot(raw[3], 3),
+  ];
+}
 
 /**
  * Validate an unknown value read from IndexedDB into a `PersistedTrackRecord`.
@@ -60,6 +99,13 @@ export function parsePersistedTrackRecord(raw: unknown): PersistedTrackRecord | 
     r.duration === null || (typeof r.duration === "number" && Number.isFinite(r.duration))
       ? r.duration
       : null;
+  const beatOffset =
+    typeof r.beatOffset === "number" && Number.isFinite(r.beatOffset) ? r.beatOffset : 0;
+  const mainCueTime =
+    typeof r.mainCueTime === "number" && Number.isFinite(r.mainCueTime) && r.mainCueTime >= 0
+      ? r.mainCueTime
+      : 0;
+  const cues = parseCueSlots(r.cues);
 
   return {
     id: r.id,
@@ -72,6 +118,9 @@ export function parsePersistedTrackRecord(raw: unknown): PersistedTrackRecord | 
     format: r.format,
     bpm,
     duration,
+    beatOffset,
+    mainCueTime,
+    cues,
     savedAt: r.savedAt,
     blob: r.blob,
   };
@@ -92,7 +141,7 @@ export function isQuotaExceededError(error: unknown): boolean {
 }
 
 /**
- * Browser-local IndexedDB persistence for user-imported audio files and metadata.
+ * Browser-local IndexedDB persistence for user-imported audio files and DJ marker metadata.
  */
 export class IndexedDbTrackStorage implements TrackStorage {
   private dbPromise: Promise<IDBDatabase> | null = null;
@@ -135,7 +184,7 @@ export class IndexedDbTrackStorage implements TrackStorage {
     });
   }
 
-  public async updateMetadata(id: string, patch: { bpm: number; duration: number }): Promise<void> {
+  public async updateMetadata(id: string, patch: TrackMarkerPatch): Promise<void> {
     const db = await this.open();
     return new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, "readwrite");
@@ -148,8 +197,12 @@ export class IndexedDbTrackStorage implements TrackStorage {
         }
         const updated: PersistedTrackRecord = {
           ...existing,
-          bpm: patch.bpm,
-          duration: patch.duration,
+          bpm: patch.bpm !== undefined ? patch.bpm : existing.bpm,
+          duration: patch.duration !== undefined ? patch.duration : existing.duration,
+          beatOffset: patch.beatOffset !== undefined ? patch.beatOffset : existing.beatOffset,
+          mainCueTime: patch.mainCueTime !== undefined ? patch.mainCueTime : existing.mainCueTime,
+          cues:
+            patch.cues !== undefined ? patch.cues.map((c) => (c ? { ...c } : null)) : existing.cues,
         };
         store.put(updated);
       };

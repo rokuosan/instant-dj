@@ -11,7 +11,7 @@ import {
   type PersistedTrackRecord,
   type TrackStorage,
 } from "../src/tracks/storage.ts";
-import type { LoadedTrack } from "../src/types/dj.ts";
+import type { LoadedTrack, TrackMarkerPatch } from "../src/types/dj.ts";
 
 function makeFakeBuiltIn(id: string, title: string, bpm: number): LoadedTrack {
   return {
@@ -64,10 +64,17 @@ class MemoryTrackStorage implements TrackStorage {
     this.records.set(record.id, record);
   }
 
-  public async updateMetadata(id: string, patch: { bpm: number; duration: number }): Promise<void> {
+  public async updateMetadata(id: string, patch: TrackMarkerPatch): Promise<void> {
     const existing = this.records.get(id);
     if (existing) {
-      this.records.set(id, { ...existing, bpm: patch.bpm, duration: patch.duration });
+      this.records.set(id, {
+        ...existing,
+        bpm: patch.bpm !== undefined ? patch.bpm : existing.bpm,
+        duration: patch.duration !== undefined ? patch.duration : existing.duration,
+        beatOffset: patch.beatOffset !== undefined ? patch.beatOffset : existing.beatOffset,
+        mainCueTime: patch.mainCueTime !== undefined ? patch.mainCueTime : existing.mainCueTime,
+        cues: patch.cues !== undefined ? patch.cues : existing.cues,
+      });
     }
   }
 
@@ -192,7 +199,14 @@ describe("TrackLibrary crate store & persistence", () => {
     expect(lib1.getStorageStats().savedCount).toBe(1);
 
     const id = addRes.added[0]!.id;
-    await storage.updateMetadata(id, { bpm: 126.5, duration: 215 });
+    lib1.updateTrackMarkers(id, {
+      bpm: 126.5,
+      duration: 215,
+      beatOffset: 0.12,
+      mainCueTime: 16.4,
+      cues: [{ index: 0, time: 32.8, label: "CUE 1", color: "#00e5ff" }, null, null, null],
+    });
+    await new Promise((r) => setTimeout(r, 0));
 
     // Hydrate into a fresh TrackLibrary before built-ins are registered
     const lib2 = new TrackLibrary(storage);
@@ -208,6 +222,10 @@ describe("TrackLibrary crate store & persistence", () => {
       expect(entries[1].saved).toBe(true);
       expect(entries[1].bpm).toBe(126.5);
       expect(entries[1].duration).toBe(215);
+      expect(entries[1].beatOffset).toBe(0.12);
+      expect(entries[1].mainCueTime).toBe(16.4);
+      expect(entries[1].cues[0]?.time).toBe(32.8);
+      expect(entries[1].cues[1]).toBeNull();
       expect(entries[1].file).toBeInstanceOf(File);
     }
 

@@ -11,7 +11,6 @@ function rgbColorForBucket(
   const wMid = mid / total;
   const wHigh = high / total;
 
-  // Low = warm coral red, Mid = deck accent (cyan or magenta), High = crisp ice white
   const r = Math.min(255, Math.round(wLow * 255 + wMid * deckAccentRgb[0] + wHigh * 235));
   const g = Math.min(255, Math.round(wLow * 78 + wMid * deckAccentRgb[1] + wHigh * 246));
   const b = Math.min(255, Math.round(wLow * 96 + wMid * deckAccentRgb[2] + wHigh * 255));
@@ -19,12 +18,14 @@ function rgbColorForBucket(
 }
 
 /**
- * Dual stacked zoomed RGB scrolling waveform monitor with beatgrid, cues, loops, and phase meter.
+ * Dual stacked zoomed RGB scrolling waveform monitor with beatgrid, Main Cue,
+ * Hot Cues, loops, Slip ghost playhead, and phase alignment meter.
  */
 export class DualWaveformCanvas {
   public readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D;
   private readonly onSeek: (deckId: DeckId, seconds: number) => void;
+  private readonly onSetMainCue: (deckId: DeckId, seconds: number) => void;
   private readonly windowSeconds = 9.0;
 
   private width = 900;
@@ -35,11 +36,15 @@ export class DualWaveformCanvas {
   private dragStartX = 0;
   private dragStartPos = 0;
 
-  constructor(onSeek: (deckId: DeckId, seconds: number) => void) {
+  constructor(
+    onSeek: (deckId: DeckId, seconds: number) => void,
+    onSetMainCue: (deckId: DeckId, seconds: number) => void,
+  ) {
     this.onSeek = onSeek;
+    this.onSetMainCue = onSetMainCue;
     this.canvas = document.createElement("canvas");
     this.canvas.className = "dual-waveform-canvas";
-    this.canvas.title = "Drag waveform horizontally to nudge / scrub";
+    this.canvas.title = "Drag to scrub · Right-click or Shift+Click to set Main Cue";
 
     const context = this.canvas.getContext("2d");
     if (!context) {
@@ -67,7 +72,6 @@ export class DualWaveformCanvas {
     const ctx = this.ctx;
     ctx.clearRect(0, 0, w, h);
 
-    // Subtle chassis background
     ctx.fillStyle = "#080b12";
     ctx.fillRect(0, 0, w, h);
 
@@ -102,11 +106,9 @@ export class DualWaveformCanvas {
       "#ff2e88",
     );
 
-    // Center divider
     ctx.fillStyle = "rgba(255,255,255,0.06)";
     ctx.fillRect(0, phaseBarH + laneH + 1, w, 2);
 
-    // Shared center playhead needle
     ctx.strokeStyle = "#ffffff";
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -132,7 +134,6 @@ export class DualWaveformCanvas {
     const meterW = Math.min(260, w * 0.34);
     const startX = centerX - meterW * 0.5;
 
-    // Beat Phase Alignment Meter
     ctx.fillStyle = "rgba(255,255,255,0.06)";
     ctx.fillRect(startX, 4, meterW, h - 8);
 
@@ -184,7 +185,6 @@ export class DualWaveformCanvas {
     const startSec = state.position - visibleHalf;
     const endSec = state.position + visibleHalf;
 
-    // Lane label badge
     ctx.fillStyle = "rgba(255,255,255,0.03)";
     ctx.fillRect(x, y, w, h);
 
@@ -205,7 +205,7 @@ export class DualWaveformCanvas {
 
       // Beatgrid ticks
       const beatDur = 60 / Math.max(40, state.baseBpm);
-      const offset = state.track?.beatOffset ?? 0;
+      const offset = state.beatOffset;
       const firstBeatIdx = Math.floor((startSec - offset) / beatDur);
       const lastBeatIdx = Math.ceil((endSec - offset) / beatDur);
       for (let b = firstBeatIdx; b <= lastBeatIdx; b++) {
@@ -221,7 +221,7 @@ export class DualWaveformCanvas {
         ctx.stroke();
       }
 
-      // RGB Waveform bars (3px step)
+      // RGB Waveform bars
       const stepPx = 3;
       const maxBarHalfH = h * 0.44;
       for (let px = 0; px < w; px += stepPx) {
@@ -241,8 +241,28 @@ export class DualWaveformCanvas {
         ctx.fillRect(px, midY - barH, 2, barH * 2);
       }
 
+      // Main CDJ Cue Marker (Orange "C")
+      const mainCueX = playheadX + (state.mainCueTime - state.position) * pxPerSec;
+      if (mainCueX >= -12 && mainCueX <= w + 12) {
+        ctx.strokeStyle = "#ff8c00";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(mainCueX, y);
+        ctx.lineTo(mainCueX, y + h);
+        ctx.stroke();
+
+        ctx.fillStyle = "#ff8c00";
+        ctx.fillRect(mainCueX - 13, y + h - 14, 13, 12);
+        ctx.fillStyle = "#080b12";
+        ctx.font = "800 9px ui-monospace, monospace";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("C", mainCueX - 6.5, y + h - 7.5);
+      }
+
       // Hot cue markers
       for (const cue of state.cues) {
+        if (!cue) continue;
         const cx = playheadX + (cue.time - state.position) * pxPerSec;
         if (cx < -10 || cx > w + 10) continue;
         ctx.strokeStyle = cue.color;
@@ -260,13 +280,27 @@ export class DualWaveformCanvas {
         ctx.textBaseline = "middle";
         ctx.fillText(String(cue.index + 1), cx + 6.5, y + 8.5);
       }
+
+      // Slip mode dashed ghost playhead
+      if (state.slipActive && Math.abs(state.slipPosition - state.position) > 0.05) {
+        const slipX = playheadX + (state.slipPosition - state.position) * pxPerSec;
+        if (slipX >= 0 && slipX <= w) {
+          ctx.save();
+          ctx.setLineDash([4, 3]);
+          ctx.strokeStyle = "rgba(255, 184, 0, 0.9)";
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.moveTo(slipX, y);
+          ctx.lineTo(slipX, y + h);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
     }
 
-    // Center hairline
     ctx.fillStyle = "rgba(255,255,255,0.08)";
     ctx.fillRect(x, midY, w, 1);
 
-    // Deck corner label
     ctx.fillStyle = accentHex;
     ctx.font = "700 10px ui-monospace, monospace";
     ctx.textAlign = "left";
@@ -276,9 +310,23 @@ export class DualWaveformCanvas {
 
   private getBeatPhase(state: DeckState): number {
     const beatDur = 60 / Math.max(40, state.baseBpm);
-    const offset = state.track?.beatOffset ?? 0;
-    const raw = (state.position - offset) / beatDur;
+    const raw = (state.position - state.beatOffset) / beatDur;
     return ((raw % 1) + 1) % 1;
+  }
+
+  private resolveDeckAndTime(
+    clientX: number,
+    clientY: number,
+  ): { deckId: DeckId; time: number } | null {
+    const rect = this.canvas.getBoundingClientRect();
+    const relY = clientY - rect.top;
+    const deckId: DeckId = relY < (rect.height + 18) * 0.5 ? "A" : "B";
+    const state = this.latestStates[deckId];
+    if (!state) return null;
+    const pxPerSec = this.width / this.windowSeconds;
+    const dx = clientX - rect.left - this.width * 0.5;
+    const time = Math.max(0, Math.min(state.duration, state.position + dx / pxPerSec));
+    return { deckId, time };
   }
 
   private resize(): void {
@@ -292,7 +340,25 @@ export class DualWaveformCanvas {
   }
 
   private bindPointer(): void {
+    this.canvas.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      const hit = this.resolveDeckAndTime(e.clientX, e.clientY);
+      if (hit) {
+        this.onSetMainCue(hit.deckId, hit.time);
+      }
+    });
+
     this.canvas.addEventListener("pointerdown", (e) => {
+      if (e.button === 2) return;
+      if (e.shiftKey) {
+        e.preventDefault();
+        const hit = this.resolveDeckAndTime(e.clientX, e.clientY);
+        if (hit) {
+          this.onSetMainCue(hit.deckId, hit.time);
+        }
+        return;
+      }
+
       const rect = this.canvas.getBoundingClientRect();
       const relY = e.clientY - rect.top;
       const deckId: DeckId = relY < (rect.height + 18) * 0.5 ? "A" : "B";
@@ -309,7 +375,6 @@ export class DualWaveformCanvas {
       if (!this.dragDeck) return;
       const dx = e.clientX - this.dragStartX;
       const pxPerSec = this.width / this.windowSeconds;
-      // Pulling left advances forward, pulling right rewinds
       const nextPos = this.dragStartPos - dx / pxPerSec;
       this.onSeek(this.dragDeck, nextPos);
     });
@@ -328,13 +393,14 @@ export class DualWaveformCanvas {
 }
 
 /**
- * Full-track overview RGB waveform scrub bar with loop & hot cue markers.
+ * Full-track overview RGB waveform scrub bar with Main Cue, Hot Cues, loops, and Slip ghost.
  */
 export class OverviewWaveformCanvas {
   public readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D;
   private readonly accentRgb: readonly [number, number, number];
   private readonly onSeek: (seconds: number) => void;
+  private readonly onSetMainCue: (seconds: number) => void;
 
   private width = 360;
   private height = 42;
@@ -342,13 +408,18 @@ export class OverviewWaveformCanvas {
   private duration = 0;
   private dragging = false;
 
-  constructor(accentRgb: readonly [number, number, number], onSeek: (seconds: number) => void) {
+  constructor(
+    accentRgb: readonly [number, number, number],
+    onSeek: (seconds: number) => void,
+    onSetMainCue: (seconds: number) => void,
+  ) {
     this.accentRgb = accentRgb;
     this.onSeek = onSeek;
+    this.onSetMainCue = onSetMainCue;
 
     this.canvas = document.createElement("canvas");
     this.canvas.className = "overview-waveform-canvas";
-    this.canvas.title = "Click or drag to seek anywhere in track";
+    this.canvas.title = "Click/drag to seek · Right-click or Shift+Click to set Main Cue";
 
     const context = this.canvas.getContext("2d");
     if (!context) {
@@ -417,11 +488,24 @@ export class OverviewWaveformCanvas {
     }
     ctx.globalAlpha = 1;
 
+    // Main Cue marker
+    const mainCueX = (state.mainCueTime / dur) * w;
+    ctx.fillStyle = "#ff8c00";
+    ctx.fillRect(mainCueX - 1, 0, 2.5, h);
+
     // Hot Cue markers
     for (const cue of state.cues) {
+      if (!cue) continue;
       const cx = (cue.time / dur) * w;
       ctx.fillStyle = cue.color;
       ctx.fillRect(cx - 1, 0, 2, h);
+    }
+
+    // Slip ghost playhead
+    if (state.slipActive && Math.abs(state.slipPosition - state.position) > 0.05) {
+      const slipX = (state.slipPosition / dur) * w;
+      ctx.fillStyle = "rgba(255, 184, 0, 0.85)";
+      ctx.fillRect(slipX - 1, 0, 2, h);
     }
 
     // Playhead needle
@@ -429,11 +513,11 @@ export class OverviewWaveformCanvas {
     ctx.fillRect(playX - 1, 0, 2, h);
   }
 
-  private seekFromPointer(clientX: number): void {
-    if (this.duration <= 0) return;
+  private timeFromPointer(clientX: number): number {
+    if (this.duration <= 0) return 0;
     const rect = this.canvas.getBoundingClientRect();
     const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / Math.max(1, rect.width)));
-    this.onSeek(ratio * this.duration);
+    return ratio * this.duration;
   }
 
   private resize(): void {
@@ -447,16 +531,28 @@ export class OverviewWaveformCanvas {
   }
 
   private bindPointer(): void {
-    this.canvas.addEventListener("pointerdown", (e) => {
+    this.canvas.addEventListener("contextmenu", (e) => {
       e.preventDefault();
+      if (this.duration > 0) {
+        this.onSetMainCue(this.timeFromPointer(e.clientX));
+      }
+    });
+
+    this.canvas.addEventListener("pointerdown", (e) => {
+      if (e.button === 2) return;
+      e.preventDefault();
+      if (e.shiftKey) {
+        this.onSetMainCue(this.timeFromPointer(e.clientX));
+        return;
+      }
       this.dragging = true;
       this.canvas.setPointerCapture(e.pointerId);
-      this.seekFromPointer(e.clientX);
+      this.onSeek(this.timeFromPointer(e.clientX));
     });
 
     this.canvas.addEventListener("pointermove", (e) => {
       if (!this.dragging) return;
-      this.seekFromPointer(e.clientX);
+      this.onSeek(this.timeFromPointer(e.clientX));
     });
 
     const end = (e: PointerEvent): void => {

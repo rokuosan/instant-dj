@@ -1,4 +1,4 @@
-import type { CuePoint, LoadedTrack, TrackMetadata } from "../types/dj.ts";
+import type { CuePoint, LoadedTrack, TrackMarkerPatch, TrackMetadata } from "../types/dj.ts";
 import { analyzeWaveform } from "./waveform.ts";
 
 export const AUDIO_ACCEPT_ATTR = "audio/*,.mp3,.wav,.flac,.ogg,.m4a,.aac,.opus,.webm,.aiff,.aif";
@@ -114,21 +114,27 @@ function estimateBpm(buffer: AudioBuffer): number {
 
 /**
  * Decode a user-supplied local audio file (MP3, WAV, FLAC, OGG, M4A, etc.) into a playable `LoadedTrack`.
+ * Local tracks start with empty Hot Cue slots (`[null, null, null, null]`) unless restored from storage.
  */
 export async function loadAudioFile(
   file: File,
   audioContext: AudioContext,
   overrideId?: string,
+  savedMarkers?: TrackMarkerPatch,
 ): Promise<LoadedTrack> {
   const arrayBuffer = await file.arrayBuffer();
   const buffer = await audioContext.decodeAudioData(arrayBuffer);
   const waveform = analyzeWaveform(buffer);
-  const bpm = estimateBpm(buffer);
+  const detectedBpm = estimateBpm(buffer);
+  const bpm =
+    savedMarkers?.bpm !== undefined && savedMarkers.bpm > 0 ? savedMarkers.bpm : detectedBpm;
 
   const title = extractTrackTitle(file.name);
   const ext = extractFileExtension(file.name);
   const formatLabel = ext ? ext.toUpperCase() : "AUDIO";
   const duration = buffer.duration;
+  const beatOffset = savedMarkers?.beatOffset ?? 0;
+  const mainCueTime = savedMarkers?.mainCueTime ?? 0;
 
   const metadata: TrackMetadata = {
     id: overrideId ?? `local-${Date.now()}-${title}`,
@@ -138,15 +144,17 @@ export async function loadAudioFile(
     musicalKey: "—",
     camelot: "—",
     duration,
-    beatOffset: 0,
+    beatOffset,
   };
 
-  const defaultCues: readonly CuePoint[] = [
-    { index: 0, time: 0, label: "CUE 1", color: "#00e5ff" },
-    { index: 1, time: duration * 0.25, label: "CUE 2", color: "#ffb800" },
-    { index: 2, time: duration * 0.5, label: "CUE 3", color: "#ff2e88" },
-    { index: 3, time: duration * 0.75, label: "CUE 4", color: "#2ce59b" },
-  ];
+  const defaultCues: readonly (CuePoint | null)[] = savedMarkers?.cues
+    ? [
+        savedMarkers.cues[0] ?? null,
+        savedMarkers.cues[1] ?? null,
+        savedMarkers.cues[2] ?? null,
+        savedMarkers.cues[3] ?? null,
+      ]
+    : [null, null, null, null];
 
-  return { metadata, buffer, waveform, defaultCues };
+  return { metadata, buffer, waveform, defaultCues, mainCueTime };
 }

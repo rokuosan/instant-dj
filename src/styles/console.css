@@ -1365,6 +1365,228 @@ body {
   border-color: rgba(255, 59, 92, 0.45);
 }
 
+/* --- Pro DJ Controls (REC, Beatgrid, Perf, Hot Cues, PFL, Sampler) --- */
+.btn-rec {
+  padding: 6px 10px;
+  gap: 6px;
+  border-color: rgba(255, 59, 92, 0.38);
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.rec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--red);
+  opacity: 0.7;
+}
+
+.btn-rec.is-recording {
+  background: rgba(255, 59, 92, 0.22);
+  border-color: var(--red);
+  color: var(--red);
+  box-shadow: 0 0 14px rgba(255, 59, 92, 0.35);
+}
+
+.btn-rec.is-recording .rec-dot {
+  opacity: 1;
+  animation: rec-pulse 1s ease-in-out infinite;
+}
+
+@keyframes rec-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.8);
+  }
+}
+
+.mini-tool-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.mini-tool-row .micro-label {
+  margin-right: auto;
+}
+
+.perf-row {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 4px;
+}
+
+.perf-row .pill-btn {
+  padding: 4px 4px;
+  text-align: center;
+}
+
+.jump-row .pill-btn {
+  flex: 1;
+  text-align: center;
+}
+
+.transport-row-5 {
+  grid-template-columns: 1.1fr 1.1fr 0.9fr 1fr 1fr;
+}
+
+.btn-cue {
+  border-color: rgba(255, 140, 0, 0.5);
+  color: #ffa534;
+}
+
+.btn-cue:hover {
+  border-color: #ff8c00;
+  background: rgba(255, 140, 0, 0.16);
+}
+
+.btn-set-cue {
+  font-size: 10px;
+  padding: 6px 5px;
+  border-color: rgba(255, 140, 0, 0.36);
+  color: #ffb866;
+}
+
+.loop-row {
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.loop-row .pill-btn {
+  padding: 3px 5px;
+  font-size: 9px;
+}
+
+.pill-btn.is-active {
+  background: rgba(44, 229, 155, 0.2);
+  border-color: var(--green);
+  color: var(--green);
+}
+
+.cue-pad-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cue-pad.is-empty {
+  border-style: dashed;
+  border-bottom-style: solid;
+  opacity: 0.72;
+}
+
+.cue-pad.is-empty:hover {
+  opacity: 1;
+  border-color: var(--deck-accent);
+}
+
+.cue-mini-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+}
+
+.cue-mini-btn {
+  flex: 1;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-recess);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  border-radius: 4px;
+  padding: 1px 4px;
+  cursor: pointer;
+}
+
+.cue-mini-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--border-bright);
+}
+
+.cue-mini-btn.is-danger:hover {
+  color: var(--red);
+  border-color: rgba(255, 59, 92, 0.5);
+}
+
+.cue-mini-btn[hidden] {
+  display: none;
+}
+
+/* Headphone PFL / Split-Cue */
+.cue-monitor-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  margin-bottom: 8px;
+  border-radius: 8px;
+  background: var(--bg-recess);
+  border: 1px solid var(--border-hairline);
+}
+
+.pfl-btn-row {
+  display: flex;
+  gap: 4px;
+}
+
+.btn-pfl.is-active {
+  background: rgba(44, 229, 155, 0.2);
+  border-color: var(--green);
+  color: var(--green);
+}
+
+.btn-split.is-active {
+  background: rgba(255, 184, 0, 0.2);
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
+/* Sampler Deck */
+.sampler-box {
+  background: var(--bg-recess);
+  border: 1px solid var(--border-hairline);
+  border-radius: 9px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.sampler-vol-slider {
+  width: 90px;
+  accent-color: var(--amber);
+}
+
+.sampler-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 5px;
+}
+
+.btn-sampler {
+  justify-content: space-between;
+  padding: 6px 8px;
+  font-size: 10px;
+  border-color: rgba(255, 184, 0, 0.35);
+}
+
+.btn-sampler:hover {
+  background: rgba(255, 184, 0, 0.16);
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
 @media (max-width: 1160px) {
   .console-grid {
     grid-template-columns: 1fr;

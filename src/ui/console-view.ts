@@ -12,6 +12,7 @@ import type {
   FxId,
   LoadedTrack,
   LoopBeats,
+  SamplerPadId,
   TransitionStyle,
 } from "../types/dj.ts";
 import { RotaryKnob } from "./knob.ts";
@@ -28,27 +29,36 @@ interface DeckUiRefs {
   readonly camelotEl: HTMLElement;
   readonly bpmEl: HTMLElement;
   readonly pitchReadoutEl: HTMLElement;
+  readonly pitchRangeBtn: HTMLButtonElement;
   readonly elapsedEl: HTMLElement;
   readonly remainEl: HTMLElement;
   readonly overviewCanvas: OverviewWaveformCanvas;
   readonly platterCanvas: PlatterCanvas;
   readonly pitchSlider: HTMLInputElement;
+  readonly slipBtn: HTMLButtonElement;
+  readonly quantizeBtn: HTMLButtonElement;
+  readonly brakeBtn: HTMLButtonElement;
   readonly playBtn: HTMLButtonElement;
   readonly cueBtn: HTMLButtonElement;
+  readonly setCueBtn: HTMLButtonElement;
   readonly syncBtn: HTMLButtonElement;
   readonly loopBtn: HTMLButtonElement;
+  readonly loopInBtn: HTMLButtonElement;
   readonly loopBeatBtns: ReadonlyMap<LoopBeats, HTMLButtonElement>;
   readonly cuePadBtns: readonly HTMLButtonElement[];
   readonly cuePadLabels: readonly HTMLElement[];
   readonly cuePadTimes: readonly HTMLElement[];
+  readonly cuePadClearBtns: readonly HTMLButtonElement[];
   readonly fxBtns: ReadonlyMap<FxId, HTMLButtonElement>;
   readonly fxWetKnob: RotaryKnob;
   readonly echoDivBtns: ReadonlyMap<EchoDivision, HTMLButtonElement>;
+  readonly trimKnob: RotaryKnob;
   readonly eqKnobs: Record<EqBand, RotaryKnob>;
   readonly eqKillBtns: Record<EqBand, HTMLButtonElement>;
   readonly filterKnob: RotaryKnob;
   readonly volumeSlider: HTMLInputElement;
   readonly vuMeter: VuMeterCanvas;
+  readonly pflBtn: HTMLButtonElement;
 }
 
 const DECK_ACCENT: Record<DeckId, string> = {
@@ -143,8 +153,15 @@ function createKeycap(code: string, label: string, extraClass = ""): HTMLElement
   return kbd;
 }
 
+function formatLoopBeatLabel(beats: LoopBeats): string {
+  if (beats === 0.25) return "1/4";
+  if (beats === 0.5) return "1/2";
+  return String(beats);
+}
+
 /**
- * Full Web DJ Console UI view binding DOM controls, Canvas visualizers, and keyboard badges.
+ * Full Pro Web DJ Console UI binding DOM controls, Canvas visualizers, Library crate,
+ * CDJ Cue / Hot Cues, Beatgrid, PFL Split-Cue, Sampler, Mix Recorder, and keyboard badges.
  */
 export class ConsoleView {
   private readonly root: HTMLElement;
@@ -158,7 +175,12 @@ export class ConsoleView {
   private readonly spectrumCanvas: SpectrumCanvas;
   private readonly spectrumBins: Uint8Array<ArrayBuffer>;
   private readonly masterKnob: RotaryKnob;
+  private readonly cueMixKnob: RotaryKnob;
+  private readonly splitCueBtn: HTMLButtonElement;
+  private readonly recBtn: HTMLButtonElement;
+  private readonly recLabelEl: HTMLElement;
   private readonly masterVu: VuMeterCanvas;
+  private readonly samplerVolSlider: HTMLInputElement;
 
   private readonly deckRefs: Record<DeckId, DeckUiRefs>;
   private readonly crossfaderSlider: HTMLInputElement;
@@ -202,7 +224,7 @@ export class ConsoleView {
     brand.className = "brand-block";
     brand.innerHTML = `
       <span class="brand-logo">INSTANT DJ</span>
-      <span class="brand-tag">WEB AUDIO · KEYBOARD CONSOLE</span>
+      <span class="brand-tag">PRO WEB AUDIO CONSOLE</span>
     `;
 
     this.hudTextEl = document.createElement("div");
@@ -218,11 +240,28 @@ export class ConsoleView {
       max: 1,
       defaultValue: 0.9,
       accentColor: "#ffb800",
-      size: 44,
+      size: 42,
       onChange: (v) => {
         this.interact();
         this.engine.setMasterVolume(v);
       },
+    });
+
+    this.recBtn = document.createElement("button");
+    this.recBtn.type = "button";
+    this.recBtn.className = "btn btn-rec";
+    this.recBtn.title = "マスター出力を録音して自動ダウンロード (.webm / .m4a)";
+    const recDot = document.createElement("span");
+    recDot.className = "rec-dot";
+    this.recLabelEl = document.createElement("span");
+    this.recLabelEl.textContent = "REC";
+    this.recBtn.append(recDot, this.recLabelEl);
+    this.recBtn.addEventListener("click", () => {
+      this.interact();
+      const recording = this.engine.toggleRecording();
+      this.onActionToast(
+        recording ? "REC · 録音を開始しました" : "REC · 録音を停止し、ダウンロードします",
+      );
     });
 
     const addMusicBtn = document.createElement("button");
@@ -243,11 +282,17 @@ export class ConsoleView {
 
     const headerRight = document.createElement("div");
     headerRight.className = "header-right";
-    headerRight.append(this.spectrumCanvas.canvas, this.masterKnob.element, addMusicBtn, helpBtn);
+    headerRight.append(
+      this.spectrumCanvas.canvas,
+      this.masterKnob.element,
+      this.recBtn,
+      addMusicBtn,
+      helpBtn,
+    );
 
     header.append(brand, this.hudTextEl, headerRight);
 
-    // --- Status Banner (dissolves automatically once audio is unlocked & playing) ---
+    // --- Status Banner ---
     this.statusBannerEl = document.createElement("div");
     this.statusBannerEl.className = "status-banner";
     this.statusBannerEl.textContent = "Synthesizing built-in studio tracks…";
@@ -256,10 +301,17 @@ export class ConsoleView {
     // --- Top Dual Stacked Waveform Stage ---
     const waveformStage = document.createElement("section");
     waveformStage.className = "waveform-stage";
-    this.dualWaveform = new DualWaveformCanvas((deckId, seconds) => {
-      this.interact();
-      this.engine.getDeck(deckId).seek(seconds);
-    });
+    this.dualWaveform = new DualWaveformCanvas(
+      (deckId, seconds) => {
+        this.interact();
+        this.engine.getDeck(deckId).seek(seconds);
+      },
+      (deckId, seconds) => {
+        this.interact();
+        const t = this.engine.getDeck(deckId).setMainCue(seconds);
+        this.onActionToast(`DECK ${deckId} · MAIN CUE SET ${formatTime(t)}`);
+      },
+    );
     waveformStage.appendChild(this.dualWaveform.canvas);
 
     // --- 3-Column Console Body ---
@@ -280,6 +332,9 @@ export class ConsoleView {
     this.autoTransProgressEl = mixerRefs.autoTransProgressEl;
     this.autoTransLabelEl = mixerRefs.autoTransLabelEl;
     this.masterVu = mixerRefs.masterVu;
+    this.cueMixKnob = mixerRefs.cueMixKnob;
+    this.splitCueBtn = mixerRefs.splitCueBtn;
+    this.samplerVolSlider = mixerRefs.samplerVolSlider;
 
     consoleGrid.append(deckARefs.panel, mixerRefs.panel, deckBRefs.panel);
 
@@ -316,7 +371,6 @@ export class ConsoleView {
     );
     this.root.appendChild(shell);
 
-    // Index all keycap elements for instant highlight updates
     const caps = this.root.querySelectorAll<HTMLElement>("[data-key-code]");
     for (const cap of caps) {
       const code = cap.dataset.keyCode;
@@ -374,6 +428,11 @@ export class ConsoleView {
     this.masterKnob.setValue(snapshot.mixer.masterVolume);
     this.masterVu.render(snapshot.mixer.masterLevelL, snapshot.mixer.masterLevelR);
 
+    this.recBtn.classList.toggle("is-recording", snapshot.mixer.recording);
+    this.recLabelEl.textContent = snapshot.mixer.recording
+      ? `REC ${formatTime(snapshot.mixer.recordingSeconds).slice(0, 5)}`
+      : "REC";
+
     this.renderDeck("A", snapshot.decks.A);
     this.renderDeck("B", snapshot.decks.B);
     this.renderMixer(snapshot);
@@ -394,6 +453,9 @@ export class ConsoleView {
 
     const sign = state.pitchPercent > 0.04 ? "+" : "";
     refs.pitchReadoutEl.textContent = `${sign}${state.pitchPercent.toFixed(1)}%`;
+    refs.pitchRangeBtn.textContent = `±${state.pitchRange}%`;
+    refs.pitchSlider.min = String(-state.pitchRange);
+    refs.pitchSlider.max = String(state.pitchRange);
     refs.pitchSlider.value = state.pitchPercent.toFixed(2);
 
     refs.elapsedEl.textContent = formatTime(state.position);
@@ -404,8 +466,14 @@ export class ConsoleView {
     refs.vuMeter.render(state.levelL, state.levelR);
 
     refs.playBtn.classList.toggle("is-active", state.playing);
+    refs.setCueBtn.title = `現在位置を Main Cue に設定 (現在: ${formatTime(state.mainCueTime)})`;
     refs.syncBtn.classList.toggle("is-active", state.synced);
     refs.loopBtn.classList.toggle("is-active", state.loopActive);
+    refs.loopInBtn.classList.toggle("is-active", state.manualLoopIn !== null);
+    refs.slipBtn.classList.toggle("is-active", state.slipActive);
+    refs.quantizeBtn.classList.toggle("is-active", state.quantize);
+    refs.brakeBtn.classList.toggle("is-active", state.braking);
+    refs.pflBtn.classList.toggle("is-active", state.pfl);
 
     for (const [beats, btn] of refs.loopBeatBtns) {
       btn.classList.toggle("is-selected", state.loopBeats === beats);
@@ -415,11 +483,22 @@ export class ConsoleView {
       const btn = refs.cuePadBtns[i];
       const labelEl = refs.cuePadLabels[i];
       const timeEl = refs.cuePadTimes[i];
-      const cue = state.cues[i];
-      if (btn && labelEl && timeEl && cue) {
+      const clearBtn = refs.cuePadClearBtns[i];
+      const cue = state.cues[i] ?? null;
+      if (!btn || !labelEl || !timeEl || !clearBtn) continue;
+
+      if (cue) {
+        btn.classList.remove("is-empty");
         btn.style.setProperty("--pad-color", cue.color);
         labelEl.textContent = cue.label;
         timeEl.textContent = formatTime(cue.time).slice(0, 5);
+        clearBtn.hidden = false;
+      } else {
+        btn.classList.add("is-empty");
+        btn.style.setProperty("--pad-color", "rgba(255,255,255,0.22)");
+        labelEl.textContent = `CUE ${i + 1}`;
+        timeEl.textContent = "＋ SET";
+        clearBtn.hidden = true;
       }
     }
 
@@ -431,6 +510,7 @@ export class ConsoleView {
       btn.classList.toggle("is-selected", state.fx.echoDivision === div);
     }
 
+    refs.trimKnob.setValue(state.trimDb);
     for (const band of ["high", "mid", "low"] as const) {
       refs.eqKnobs[band].setValue(state.eq[band]);
       refs.eqKnobs[band].setDimmed(state.eqKill[band]);
@@ -445,6 +525,9 @@ export class ConsoleView {
     this.crossfaderSlider.value = mixer.crossfader.toFixed(3);
     this.curveSmoothBtn.classList.toggle("is-selected", mixer.curve === "smooth");
     this.curveCutBtn.classList.toggle("is-selected", mixer.curve === "cut");
+    this.cueMixKnob.setValue(mixer.cueMix);
+    this.splitCueBtn.classList.toggle("is-active", mixer.splitCue);
+    this.samplerVolSlider.value = mixer.samplerVolume.toFixed(2);
 
     for (const [style, btn] of this.transitionStyleBtns) {
       btn.classList.toggle("is-selected", mixer.transitionStyle === style);
@@ -526,7 +609,7 @@ export class ConsoleView {
 
     header.append(idBadge, trackMeta, keyPill, loadBtn, fileInput);
 
-    // Drag & Drop support (OS audio files or Library Crate rows) on Deck panel
+    // Drag & Drop support
     panel.addEventListener("dragover", (e) => {
       const types = e.dataTransfer?.types;
       if (types?.includes("Files") || types?.includes(LIBRARY_DRAG_MIME)) {
@@ -575,14 +658,61 @@ export class ConsoleView {
     pitchReadoutEl.className = "pitch-readout";
     pitchReadoutEl.textContent = "0.0%";
     bpmWrap.append(bpmEl, bpmUnit, pitchReadoutEl);
-
     telemetry.append(elapsedEl, bpmWrap, remainEl);
 
-    // 3. Overview Scrub Waveform
-    const overviewCanvas = new OverviewWaveformCanvas(DECK_ACCENT_RGB[id], (seconds) => {
-      this.interact();
-      this.engine.getDeck(id).seek(seconds);
+    // Beatgrid & BPM calibration strip
+    const gridBar = document.createElement("div");
+    gridBar.className = "mini-tool-row";
+    const tapBtn = this.createMiniBtn("TAP", "曲に合わせて3回以上クリックしてBPM設定", () => {
+      const bpm = this.engine.getDeck(id).tapBpm();
+      if (bpm !== null) {
+        this.onActionToast(`DECK ${id} · TAP BPM ${bpm.toFixed(1)}`);
+      }
     });
+    const halfBpmBtn = this.createMiniBtn("÷2", "BPM を半分にする", () => {
+      const next = this.engine.getDeck(id).multiplyBaseBpm(0.5);
+      this.onActionToast(`DECK ${id} · BPM ${next.toFixed(1)}`);
+    });
+    const dblBpmBtn = this.createMiniBtn("×2", "BPM を2倍にする", () => {
+      const next = this.engine.getDeck(id).multiplyBaseBpm(2);
+      this.onActionToast(`DECK ${id} · BPM ${next.toFixed(1)}`);
+    });
+    const setGridBtn = this.createMiniBtn("GRID 1", "現在位置をビートグリッドの先頭に設定", () => {
+      const t = this.engine.getDeck(id).setBeatGridHere();
+      this.onActionToast(`DECK ${id} · BEATGRID SET ${formatTime(t)}`);
+    });
+    const gridLeftBtn = this.createMiniBtn("◂", "ビートグリッドを -10ms 移動", () => {
+      this.engine.getDeck(id).nudgeBeatGrid(-0.01);
+    });
+    const gridRightBtn = this.createMiniBtn("▸", "ビートグリッドを +10ms 移動", () => {
+      this.engine.getDeck(id).nudgeBeatGrid(0.01);
+    });
+    gridBar.append(
+      Object.assign(document.createElement("span"), {
+        className: "micro-label",
+        textContent: "GRID",
+      }),
+      tapBtn,
+      halfBpmBtn,
+      dblBpmBtn,
+      gridLeftBtn,
+      setGridBtn,
+      gridRightBtn,
+    );
+
+    // 3. Overview Scrub Waveform
+    const overviewCanvas = new OverviewWaveformCanvas(
+      DECK_ACCENT_RGB[id],
+      (seconds) => {
+        this.interact();
+        this.engine.getDeck(id).seek(seconds);
+      },
+      (seconds) => {
+        this.interact();
+        const t = this.engine.getDeck(id).setMainCue(seconds);
+        this.onActionToast(`DECK ${id} · MAIN CUE SET ${formatTime(t)}`);
+      },
+    );
 
     // 4. Motorized Platter + Pitch Fader
     const platterRow = document.createElement("div");
@@ -596,18 +726,25 @@ export class ConsoleView {
 
     const pitchStrip = document.createElement("div");
     pitchStrip.className = "pitch-strip";
-    const pitchLabel = document.createElement("span");
-    pitchLabel.className = "micro-label";
-    pitchLabel.textContent = "TEMPO";
+    const pitchRangeBtn = document.createElement("button");
+    pitchRangeBtn.type = "button";
+    pitchRangeBtn.className = "btn btn-xs btn-ghost";
+    pitchRangeBtn.textContent = "±16%";
+    pitchRangeBtn.title = "テンポレンジ切替 (±8% / ±16% / ±50%)";
+    pitchRangeBtn.addEventListener("click", () => {
+      this.interact();
+      const range = this.engine.getDeck(id).cyclePitchRange();
+      this.onActionToast(`DECK ${id} · PITCH RANGE ±${range}%`);
+    });
 
     const pitchSlider = document.createElement("input");
     pitchSlider.type = "range";
     pitchSlider.className = "vertical-fader pitch-fader";
-    pitchSlider.min = "-12";
-    pitchSlider.max = "12";
+    pitchSlider.min = "-16";
+    pitchSlider.max = "16";
     pitchSlider.step = "0.05";
     pitchSlider.value = "0";
-    pitchSlider.title = "Tempo Pitch (±12%) · Double-click to reset";
+    pitchSlider.title = "Tempo Pitch · Double-click to reset";
     pitchSlider.addEventListener("input", () => {
       this.interact();
       this.engine.getDeck(id).setPitchPercent(Number(pitchSlider.value));
@@ -627,21 +764,74 @@ export class ConsoleView {
       this.onActionToast(`DECK ${id} · TEMPO RESET 0%`);
     });
 
-    pitchStrip.append(pitchLabel, pitchSlider, pitchResetBtn);
+    pitchStrip.append(pitchRangeBtn, pitchSlider, pitchResetBtn);
     if (id === "A") {
       platterRow.append(pitchStrip, platterCanvas.canvas);
     } else {
       platterRow.append(platterCanvas.canvas, pitchStrip);
     }
 
-    // 5. Transport & Beat Loop Strip
+    // 4b. Pro Performance Row (Bend, Brake, Slip, Quantize + Beat Jump)
+    const perfRow = document.createElement("div");
+    perfRow.className = "mini-tool-row perf-row";
+
+    const bendDownBtn = this.createMomentaryBtn(
+      "BEND -",
+      () => {
+        this.engine.getDeck(id).setNudgeRateDelta(-0.06);
+      },
+      () => {
+        this.engine.getDeck(id).setNudgeRateDelta(0);
+      },
+    );
+    const bendUpBtn = this.createMomentaryBtn(
+      "BEND +",
+      () => {
+        this.engine.getDeck(id).setNudgeRateDelta(0.06);
+      },
+      () => {
+        this.engine.getDeck(id).setNudgeRateDelta(0);
+      },
+    );
+    const brakeBtn = this.createMiniBtn("BRAKE", "アナログターンテーブル風ブレーキ停止", () => {
+      this.engine.getDeck(id).triggerBrake();
+      this.onActionToast(`DECK ${id} · VINYL BRAKE`);
+    });
+    const slipBtn = this.createMiniBtn("SLIP", "Slip モード (ループ中も裏で進行)", () => {
+      const on = this.engine.getDeck(id).toggleSlip();
+      this.onActionToast(`DECK ${id} · SLIP ${on ? "ON" : "OFF"}`);
+    });
+    const quantizeBtn = this.createMiniBtn("QNTZ", "Quantize (Cue/Loopを拍へ吸着)", () => {
+      const on = this.engine.getDeck(id).toggleQuantize();
+      this.onActionToast(`DECK ${id} · QUANTIZE ${on ? "ON" : "OFF"}`);
+    });
+    perfRow.append(bendDownBtn, bendUpBtn, brakeBtn, slipBtn, quantizeBtn);
+
+    const jumpRow = document.createElement("div");
+    jumpRow.className = "mini-tool-row jump-row";
+    jumpRow.appendChild(
+      Object.assign(document.createElement("span"), {
+        className: "micro-label",
+        textContent: "JUMP",
+      }),
+    );
+    for (const beats of [-4, -1, 1, 4] as const) {
+      const label = beats > 0 ? `+${beats}B` : `${beats}B`;
+      jumpRow.appendChild(
+        this.createMiniBtn(label, `${label} ビートジャンプ`, () => {
+          this.engine.getDeck(id).beatJump(beats);
+        }),
+      );
+    }
+
+    // 5. Transport Row (PLAY, CDJ CUE, SET CUE, SYNC, LOOP)
     const transportRow = document.createElement("div");
-    transportRow.className = "transport-row";
+    transportRow.className = "transport-row transport-row-5";
 
     const playBtn = document.createElement("button");
     playBtn.type = "button";
     playBtn.className = "btn btn-transport btn-play";
-    playBtn.append("PLAY ", createKeycap(keys.play.code, keys.play.label));
+    playBtn.append("PLAY ", createKeycap(keys.play.code, keys.play.label, "keycap-xs"));
     playBtn.addEventListener("click", () => {
       this.interact();
       this.engine.getDeck(id).togglePlay();
@@ -652,17 +842,43 @@ export class ConsoleView {
     const cueBtn = document.createElement("button");
     cueBtn.type = "button";
     cueBtn.className = "btn btn-transport btn-cue";
-    cueBtn.append("CUE ", createKeycap(keys.cue.code, keys.cue.label));
-    cueBtn.addEventListener("click", () => {
+    cueBtn.title = "CDJ Cue: 停止中に別位置で押すと設定 / Cue上で長押しするとプレビュー再生";
+    cueBtn.append("CUE ", createKeycap(keys.cue.code, keys.cue.label, "keycap-xs"));
+    cueBtn.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
       this.interact();
-      this.engine.getDeck(id).triggerCue();
-      this.onActionToast(`DECK ${id} · CUE`);
+      cueBtn.setPointerCapture(e.pointerId);
+      const action = this.engine.getDeck(id).cuePress();
+      if (action === "set") {
+        this.onActionToast(
+          `DECK ${id} · MAIN CUE SET ${formatTime(this.engine.getDeck(id).getSnapshot().mainCueTime)}`,
+        );
+      } else if (action === "preview") {
+        this.onActionToast(`DECK ${id} · CUE PREVIEW`);
+      } else {
+        this.onActionToast(`DECK ${id} · RETURN TO CUE`);
+      }
+    });
+    const endCue = (): void => {
+      this.engine.getDeck(id).cueRelease();
+    };
+    cueBtn.addEventListener("pointerup", endCue);
+    cueBtn.addEventListener("pointercancel", endCue);
+
+    const setCueBtn = document.createElement("button");
+    setCueBtn.type = "button";
+    setCueBtn.className = "btn btn-transport btn-set-cue";
+    setCueBtn.textContent = "SET CUE";
+    setCueBtn.addEventListener("click", () => {
+      this.interact();
+      const t = this.engine.getDeck(id).setMainCue();
+      this.onActionToast(`DECK ${id} · MAIN CUE SET ${formatTime(t)}`);
     });
 
     const syncBtn = document.createElement("button");
     syncBtn.type = "button";
     syncBtn.className = "btn btn-transport btn-sync";
-    syncBtn.append("SYNC ", createKeycap(keys.sync.code, keys.sync.label));
+    syncBtn.append("SYNC ", createKeycap(keys.sync.code, keys.sync.label, "keycap-xs"));
     syncBtn.addEventListener("click", () => {
       this.interact();
       this.engine.syncDeck(id);
@@ -672,29 +888,44 @@ export class ConsoleView {
     const loopBtn = document.createElement("button");
     loopBtn.type = "button";
     loopBtn.className = "btn btn-transport btn-loop";
-    loopBtn.append("LOOP ", createKeycap(keys.loop.code, keys.loop.label));
+    loopBtn.append("LOOP ", createKeycap(keys.loop.code, keys.loop.label, "keycap-xs"));
     loopBtn.addEventListener("click", () => {
       this.interact();
       const active = this.engine.getDeck(id).toggleLoop();
       this.onActionToast(`DECK ${id} · LOOP ${active ? "ON" : "OFF"}`);
     });
 
-    transportRow.append(playBtn, cueBtn, syncBtn, loopBtn);
+    transportRow.append(playBtn, cueBtn, setCueBtn, syncBtn, loopBtn);
 
-    // Loop beats selector
+    // Loop controls: IN / OUT / ÷2 / ×2 + beat pills
     const loopBeatsRow = document.createElement("div");
-    loopBeatsRow.className = "pill-row";
-    const loopBeatLabel = document.createElement("span");
-    loopBeatLabel.className = "micro-label";
-    loopBeatLabel.textContent = "LOOP BEATS";
-    loopBeatsRow.appendChild(loopBeatLabel);
+    loopBeatsRow.className = "pill-row loop-row";
+    const loopInBtn = this.createMiniBtn("IN", "手動ループ開始位置を設定", () => {
+      const t = this.engine.getDeck(id).setLoopIn();
+      this.onActionToast(`DECK ${id} · LOOP IN ${formatTime(t)}`);
+    });
+    const loopOutBtn = this.createMiniBtn("OUT", "手動ループ終了位置を設定して開始", () => {
+      const ok = this.engine.getDeck(id).setLoopOut();
+      if (ok) {
+        this.onActionToast(`DECK ${id} · MANUAL LOOP ON`);
+      }
+    });
+    const loopHalfBtn = this.createMiniBtn("÷2", "ループ長を半分にする", () => {
+      const b = this.engine.getDeck(id).halveLoop();
+      this.onActionToast(`DECK ${id} · LOOP ${formatLoopBeatLabel(b)}B`);
+    });
+    const loopDblBtn = this.createMiniBtn("×2", "ループ長を2倍にする", () => {
+      const b = this.engine.getDeck(id).doubleLoop();
+      this.onActionToast(`DECK ${id} · LOOP ${formatLoopBeatLabel(b)}B`);
+    });
+    loopBeatsRow.append(loopInBtn, loopOutBtn, loopHalfBtn, loopDblBtn);
 
     const loopBeatBtns = new Map<LoopBeats, HTMLButtonElement>();
-    for (const beats of [0.5, 1, 2, 4, 8] as const) {
+    for (const beats of [0.25, 0.5, 1, 2, 4, 8, 16] as const) {
       const bBtn = document.createElement("button");
       bBtn.type = "button";
       bBtn.className = "pill-btn";
-      bBtn.textContent = beats === 0.5 ? "1/2" : `${beats}`;
+      bBtn.textContent = formatLoopBeatLabel(beats);
       bBtn.addEventListener("click", () => {
         this.interact();
         this.engine.getDeck(id).setLoopBeats(beats);
@@ -703,45 +934,92 @@ export class ConsoleView {
       loopBeatsRow.appendChild(bBtn);
     }
 
-    // 6. Hot Cue Performance Pads
+    // 6. User-Selectable Hot Cue Performance Pads
     const cueGrid = document.createElement("div");
     cueGrid.className = "cue-grid";
     const cuePadBtns: HTMLButtonElement[] = [];
     const cuePadLabels: HTMLElement[] = [];
     const cuePadTimes: HTMLElement[] = [];
-    const cueSectionNames = ["INTRO", "BUILD", "DROP", "OUTRO"] as const;
+    const cuePadClearBtns: HTMLButtonElement[] = [];
 
     for (const idx of [0, 1, 2, 3] as const) {
+      const padWrap = document.createElement("div");
+      padWrap.className = "cue-pad-wrap";
+
       const pad = document.createElement("button");
       pad.type = "button";
-      pad.className = "cue-pad";
+      pad.className = "cue-pad is-empty";
+      pad.title = "空なら現在位置を設定 / 設定済みならジャンプ再生 (Shiftで上書き / Altで削除)";
       const keyInfo = keys.cues[idx]!;
       const top = document.createElement("div");
       top.className = "cue-pad-top";
       const labelSpan = document.createElement("span");
-      labelSpan.textContent = cueSectionNames[idx]!;
+      labelSpan.textContent = `CUE ${idx + 1}`;
       top.append(labelSpan, createKeycap(keyInfo.code, keyInfo.label, "keycap-xs"));
 
       const timeSpan = document.createElement("div");
       timeSpan.className = "cue-pad-time";
-      timeSpan.textContent = "00:00";
+      timeSpan.textContent = "＋ SET";
 
       pad.append(top, timeSpan);
       pad.addEventListener("click", (e) => {
         this.interact();
-        if (e.shiftKey) {
-          this.engine.getDeck(id).setHotCue(idx);
-          this.onActionToast(`DECK ${id} · SAVED HOT CUE ${idx + 1}`);
+        if (e.altKey) {
+          this.engine.getDeck(id).clearHotCue(idx);
+          this.onActionToast(`DECK ${id} · CLEARED HOT CUE ${idx + 1}`);
+        } else if (e.shiftKey) {
+          const cue = this.engine.getDeck(id).setHotCue(idx);
+          this.onActionToast(
+            `DECK ${id} · SAVED HOT CUE ${idx + 1} (${formatTime(cue?.time ?? 0).slice(0, 5)})`,
+          );
         } else {
-          this.engine.getDeck(id).triggerHotCue(idx);
-          this.onActionToast(`DECK ${id} · HOT CUE ${idx + 1}`);
+          const res = this.engine.getDeck(id).triggerHotCue(idx);
+          this.onActionToast(
+            res === "set"
+              ? `DECK ${id} · SET HOT CUE ${idx + 1}`
+              : `DECK ${id} · HOT CUE ${idx + 1}`,
+          );
         }
       });
+
+      const miniActions = document.createElement("div");
+      miniActions.className = "cue-mini-actions";
+
+      const setBtn = document.createElement("button");
+      setBtn.type = "button";
+      setBtn.className = "cue-mini-btn";
+      setBtn.textContent = "SET";
+      setBtn.title = `現在位置を Hot Cue ${idx + 1} に上書き保存`;
+      setBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.interact();
+        const cue = this.engine.getDeck(id).setHotCue(idx);
+        this.onActionToast(
+          `DECK ${id} · SAVED HOT CUE ${idx + 1} (${formatTime(cue?.time ?? 0).slice(0, 5)})`,
+        );
+      });
+
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "cue-mini-btn is-danger";
+      clearBtn.textContent = "×";
+      clearBtn.title = `Hot Cue ${idx + 1} を削除`;
+      clearBtn.hidden = true;
+      clearBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.interact();
+        this.engine.getDeck(id).clearHotCue(idx);
+        this.onActionToast(`DECK ${id} · CLEARED HOT CUE ${idx + 1}`);
+      });
+
+      miniActions.append(setBtn, clearBtn);
+      padWrap.append(pad, miniActions);
 
       cuePadBtns.push(pad);
       cuePadLabels.push(labelSpan);
       cuePadTimes.push(timeSpan);
-      cueGrid.appendChild(pad);
+      cuePadClearBtns.push(clearBtn);
+      cueGrid.appendChild(padWrap);
     }
 
     // 7. Per-Deck FX Rack
@@ -808,7 +1086,7 @@ export class ConsoleView {
       max: 1,
       defaultValue: 0.65,
       accentColor: "#ffb800",
-      size: 48,
+      size: 46,
       keyBadges: [keys.wet],
       onChange: (v) => {
         this.interact();
@@ -819,7 +1097,22 @@ export class ConsoleView {
     fxRow.append(fxGrid, fxWetKnob.element);
     fxSection.append(fxHeader, fxRow);
 
-    // Channel EQ / Filter / Volume are built inside Center Mixer for authentic club ergonomics!
+    // Mixer Strip Controls
+    const trimKnob = new RotaryKnob({
+      label: "TRIM",
+      min: -12,
+      max: 12,
+      defaultValue: 0,
+      bipolar: true,
+      accentColor: "#2ce59b",
+      size: 42,
+      formatValue: (v) => `${v >= 0 ? "+" : ""}${Math.round(v)}dB`,
+      onChange: (v) => {
+        this.interact();
+        this.engine.getDeck(id).setTrimDb(v);
+      },
+    });
+
     const eqKnobs: Record<EqBand, RotaryKnob> = {
       high: new RotaryKnob({
         label: "HI",
@@ -828,7 +1121,7 @@ export class ConsoleView {
         defaultValue: 0,
         bipolar: true,
         accentColor: accent,
-        size: 46,
+        size: 42,
         formatValue: (v) => `${v >= 0 ? "+" : ""}${Math.round(v * 100)}`,
         onChange: (v) => {
           this.interact();
@@ -842,7 +1135,7 @@ export class ConsoleView {
         defaultValue: 0,
         bipolar: true,
         accentColor: accent,
-        size: 46,
+        size: 42,
         formatValue: (v) => `${v >= 0 ? "+" : ""}${Math.round(v * 100)}`,
         onChange: (v) => {
           this.interact();
@@ -856,7 +1149,7 @@ export class ConsoleView {
         defaultValue: 0,
         bipolar: true,
         accentColor: accent,
-        size: 46,
+        size: 42,
         formatValue: (v) => `${v >= 0 ? "+" : ""}${Math.round(v * 100)}`,
         onChange: (v) => {
           this.interact();
@@ -878,7 +1171,7 @@ export class ConsoleView {
       defaultValue: 0,
       bipolar: true,
       accentColor: "#ffb800",
-      size: 50,
+      size: 46,
       keyBadges: keys.filter,
       formatValue: (v) => {
         if (Math.abs(v) < 0.03) return "CTR";
@@ -888,6 +1181,17 @@ export class ConsoleView {
         this.interact();
         this.engine.getDeck(id).setFilter(v);
       },
+    });
+
+    const pflBtn = document.createElement("button");
+    pflBtn.type = "button";
+    pflBtn.className = "btn btn-xs btn-pfl";
+    pflBtn.textContent = `PFL ${id}`;
+    pflBtn.title = `Deck ${id} をヘッドホン試聴 (Pre-Fader Listen)`;
+    pflBtn.addEventListener("click", () => {
+      this.interact();
+      const on = this.engine.toggleDeckPfl(id);
+      this.onActionToast(`HEADPHONES · PFL ${id} ${on ? "ON" : "OFF"}`);
     });
 
     const volumeSlider = document.createElement("input");
@@ -903,13 +1207,16 @@ export class ConsoleView {
       this.engine.getDeck(id).setVolume(Number(volumeSlider.value));
     });
 
-    const vuMeter = new VuMeterCanvas(112);
+    const vuMeter = new VuMeterCanvas(104);
 
     panel.append(
       header,
       telemetry,
+      gridBar,
       overviewCanvas.canvas,
       platterRow,
+      perfRow,
+      jumpRow,
       transportRow,
       loopBeatsRow,
       cueGrid,
@@ -924,28 +1231,75 @@ export class ConsoleView {
       camelotEl,
       bpmEl,
       pitchReadoutEl,
+      pitchRangeBtn,
       elapsedEl,
       remainEl,
       overviewCanvas,
       platterCanvas,
       pitchSlider,
+      slipBtn,
+      quantizeBtn,
+      brakeBtn,
       playBtn,
       cueBtn,
+      setCueBtn,
       syncBtn,
       loopBtn,
+      loopInBtn,
       loopBeatBtns,
       cuePadBtns,
       cuePadLabels,
       cuePadTimes,
+      cuePadClearBtns,
       fxBtns,
       fxWetKnob,
       echoDivBtns,
+      trimKnob,
       eqKnobs,
       eqKillBtns,
       filterKnob,
       volumeSlider,
       vuMeter,
+      pflBtn,
     };
+  }
+
+  private createMiniBtn(label: string, title: string, onClick: () => void): HTMLButtonElement {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pill-btn";
+    btn.textContent = label;
+    btn.title = title;
+    btn.addEventListener("click", () => {
+      this.interact();
+      onClick();
+    });
+    return btn;
+  }
+
+  private createMomentaryBtn(
+    label: string,
+    onDown: () => void,
+    onUp: () => void,
+  ): HTMLButtonElement {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pill-btn";
+    btn.textContent = label;
+    btn.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      this.interact();
+      btn.setPointerCapture(e.pointerId);
+      btn.classList.add("is-selected");
+      onDown();
+    });
+    const end = (): void => {
+      btn.classList.remove("is-selected");
+      onUp();
+    };
+    btn.addEventListener("pointerup", end);
+    btn.addEventListener("pointercancel", end);
+    return btn;
   }
 
   private createKillBtn(
@@ -979,6 +1333,9 @@ export class ConsoleView {
     autoTransProgressEl: HTMLElement;
     autoTransLabelEl: HTMLElement;
     masterVu: VuMeterCanvas;
+    cueMixKnob: RotaryKnob;
+    splitCueBtn: HTMLButtonElement;
+    samplerVolSlider: HTMLInputElement;
   } {
     const panel = document.createElement("section");
     panel.className = "mixer-panel";
@@ -998,7 +1355,6 @@ export class ConsoleView {
     });
     mixerTitle.appendChild(dropBtn);
 
-    // Channel Strips + Center Master VU
     const stripsRow = document.createElement("div");
     stripsRow.className = "mixer-strips";
 
@@ -1009,7 +1365,7 @@ export class ConsoleView {
       const chTitle = document.createElement("div");
       chTitle.className = "channel-label";
       chTitle.textContent = label;
-      col.appendChild(chTitle);
+      col.append(chTitle, refs.trimKnob.element);
 
       for (const band of ["high", "mid", "low"] as const) {
         const eqUnit = document.createElement("div");
@@ -1028,7 +1384,38 @@ export class ConsoleView {
     const faderStage = document.createElement("div");
     faderStage.className = "mixer-fader-stage";
 
-    const masterVu = new VuMeterCanvas(112);
+    // Headphone PFL / Split-Cue monitoring strip
+    const cueMonitor = document.createElement("div");
+    cueMonitor.className = "cue-monitor-box";
+    const cueMixKnob = new RotaryKnob({
+      label: "CUE MIX",
+      min: 0,
+      max: 1,
+      defaultValue: 0.5,
+      accentColor: "#2ce59b",
+      size: 40,
+      formatValue: (v) => (v < 0.2 ? "MST" : v > 0.8 ? "CUE" : `${Math.round(v * 100)}%`),
+      onChange: (v) => {
+        this.interact();
+        this.engine.setCueMix(v);
+      },
+    });
+    const pflBtnRow = document.createElement("div");
+    pflBtnRow.className = "pfl-btn-row";
+    pflBtnRow.append(deckA.pflBtn, deckB.pflBtn);
+    const splitCueBtn = document.createElement("button");
+    splitCueBtn.type = "button";
+    splitCueBtn.className = "btn btn-xs btn-ghost btn-split";
+    splitCueBtn.textContent = "SPLIT L/R";
+    splitCueBtn.title = "左=CUE / 右=MASTER のモノラル分割試聴";
+    splitCueBtn.addEventListener("click", () => {
+      this.interact();
+      const on = this.engine.toggleSplitCue();
+      this.onActionToast(`HEADPHONES · SPLIT CUE ${on ? "ON (L=CUE / R=MST)" : "OFF"}`);
+    });
+    cueMonitor.append(pflBtnRow, cueMixKnob.element, splitCueBtn);
+
+    const masterVu = new VuMeterCanvas(104);
     const faderCluster = document.createElement("div");
     faderCluster.className = "fader-cluster";
 
@@ -1036,10 +1423,7 @@ export class ConsoleView {
     chAFaderWrap.className = "fader-col";
     chAFaderWrap.append(
       deckA.volumeSlider,
-      Object.assign(document.createElement("span"), {
-        className: "micro-label",
-        textContent: "VOL A",
-      }),
+      Object.assign(document.createElement("span"), { className: "micro-label", textContent: "A" }),
     );
 
     const vuWrap = document.createElement("div");
@@ -1050,14 +1434,11 @@ export class ConsoleView {
     chBFaderWrap.className = "fader-col";
     chBFaderWrap.append(
       deckB.volumeSlider,
-      Object.assign(document.createElement("span"), {
-        className: "micro-label",
-        textContent: "VOL B",
-      }),
+      Object.assign(document.createElement("span"), { className: "micro-label", textContent: "B" }),
     );
 
     faderCluster.append(chAFaderWrap, vuWrap, chBFaderWrap);
-    faderStage.append(faderCluster);
+    faderStage.append(cueMonitor, faderCluster);
 
     const topMixerGrid = document.createElement("div");
     topMixerGrid.className = "mixer-top-grid";
@@ -1198,7 +1579,49 @@ export class ConsoleView {
     xfRail.append(xfTagA, crossfaderSlider, xfTagB);
     xfBox.append(xfHead, xfRail);
 
-    panel.append(mixerTitle, stripsRow, transBox, xfBox);
+    // 4-Pad FX Sampler Deck
+    const samplerBox = document.createElement("div");
+    samplerBox.className = "sampler-box";
+    const samplerHead = document.createElement("div");
+    samplerHead.className = "section-title-row";
+    samplerHead.innerHTML = `<span class="micro-label">SAMPLER FX</span>`;
+    const samplerVolSlider = document.createElement("input");
+    samplerVolSlider.type = "range";
+    samplerVolSlider.className = "sampler-vol-slider";
+    samplerVolSlider.min = "0";
+    samplerVolSlider.max = "1";
+    samplerVolSlider.step = "0.01";
+    samplerVolSlider.value = "0.72";
+    samplerVolSlider.title = "Sampler Volume";
+    samplerVolSlider.addEventListener("input", () => {
+      this.interact();
+      this.engine.setSamplerVolume(Number(samplerVolSlider.value));
+    });
+    samplerHead.appendChild(samplerVolSlider);
+
+    const samplerGrid = document.createElement("div");
+    samplerGrid.className = "sampler-grid";
+    const pads: Array<[SamplerPadId, string, string, string]> = [
+      ["airhorn", "AIRHORN", "F1", "F1"],
+      ["siren", "SIREN", "F2", "F2"],
+      ["impact", "IMPACT", "F3", "F3"],
+      ["riser", "RISER", "F4", "F4"],
+    ];
+    for (const [padId, name, code, label] of pads) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sampler";
+      btn.append(name, createKeycap(code, label, "keycap-xs"));
+      btn.addEventListener("click", () => {
+        this.interact();
+        const ok = this.engine.triggerSampler(padId);
+        this.onActionToast(ok ? `SAMPLER · ${name}` : "SAMPLER · INITIALIZING…");
+      });
+      samplerGrid.appendChild(btn);
+    }
+    samplerBox.append(samplerHead, samplerGrid);
+
+    panel.append(mixerTitle, stripsRow, transBox, xfBox, samplerBox);
 
     return {
       panel,
@@ -1211,6 +1634,9 @@ export class ConsoleView {
       autoTransProgressEl,
       autoTransLabelEl,
       masterVu,
+      cueMixKnob,
+      splitCueBtn,
+      samplerVolSlider,
     };
   }
 
@@ -1218,9 +1644,9 @@ export class ConsoleView {
     const bar = document.createElement("footer");
     bar.className = "quick-keybar";
     bar.innerHTML = `
-      <span class="keybar-group"><strong class="txt-cyan">DECK A:</strong> <kbd class="keycap keycap-xs" data-key-code="KeyQ">Q</kbd> Play · <kbd class="keycap keycap-xs" data-key-code="KeyW">W</kbd><kbd class="keycap keycap-xs" data-key-code="KeyE">E</kbd><kbd class="keycap keycap-xs" data-key-code="KeyR">R</kbd><kbd class="keycap keycap-xs" data-key-code="KeyT">T</kbd> FX · <kbd class="keycap keycap-xs" data-key-code="KeyS">S</kbd><kbd class="keycap keycap-xs" data-key-code="KeyD">D</kbd><kbd class="keycap keycap-xs" data-key-code="KeyF">F</kbd> Filter · <kbd class="keycap keycap-xs" data-key-code="KeyZ">Z</kbd><kbd class="keycap keycap-xs" data-key-code="KeyX">X</kbd><kbd class="keycap keycap-xs" data-key-code="KeyC">C</kbd> Kill</span>
-      <span class="keybar-group"><strong class="txt-amber">MIX:</strong> <kbd class="keycap keycap-xs" data-key-code="ArrowLeft">←</kbd><kbd class="keycap keycap-xs" data-key-code="ArrowDown">↓</kbd><kbd class="keycap keycap-xs" data-key-code="ArrowRight">→</kbd> Crossfade · <kbd class="keycap keycap-xs" data-key-code="Space">Space</kbd> Auto Mix · <kbd class="keycap keycap-xs" data-key-code="Enter">Enter</kbd> Style</span>
-      <span class="keybar-group"><strong class="txt-magenta">DECK B:</strong> <kbd class="keycap keycap-xs" data-key-code="KeyP">P</kbd> Play · <kbd class="keycap keycap-xs" data-key-code="KeyY">Y</kbd><kbd class="keycap keycap-xs" data-key-code="KeyU">U</kbd><kbd class="keycap keycap-xs" data-key-code="KeyI">I</kbd><kbd class="keycap keycap-xs" data-key-code="KeyO">O</kbd> FX · <kbd class="keycap keycap-xs" data-key-code="KeyJ">J</kbd><kbd class="keycap keycap-xs" data-key-code="KeyK">K</kbd><kbd class="keycap keycap-xs" data-key-code="KeyL">L</kbd> Filter · <kbd class="keycap keycap-xs" data-key-code="KeyN">N</kbd><kbd class="keycap keycap-xs" data-key-code="KeyM">M</kbd><kbd class="keycap keycap-xs" data-key-code="Comma">,</kbd> Kill</span>
+      <span class="keybar-group"><strong class="txt-cyan">DECK A:</strong> <kbd class="keycap keycap-xs" data-key-code="KeyQ">Q</kbd> Play · <kbd class="keycap keycap-xs" data-key-code="KeyA">A</kbd> Cue · <kbd class="keycap keycap-xs" data-key-code="KeyW">W</kbd><kbd class="keycap keycap-xs" data-key-code="KeyE">E</kbd><kbd class="keycap keycap-xs" data-key-code="KeyR">R</kbd><kbd class="keycap keycap-xs" data-key-code="KeyT">T</kbd> FX · <kbd class="keycap keycap-xs" data-key-code="KeyZ">Z</kbd><kbd class="keycap keycap-xs" data-key-code="KeyX">X</kbd><kbd class="keycap keycap-xs" data-key-code="KeyC">C</kbd> Kill</span>
+      <span class="keybar-group"><strong class="txt-amber">MIX:</strong> <kbd class="keycap keycap-xs" data-key-code="ArrowLeft">←</kbd><kbd class="keycap keycap-xs" data-key-code="ArrowDown">↓</kbd><kbd class="keycap keycap-xs" data-key-code="ArrowRight">→</kbd> XF · <kbd class="keycap keycap-xs" data-key-code="Space">Space</kbd> Mix · <kbd class="keycap keycap-xs" data-key-code="F1">F1</kbd>-<kbd class="keycap keycap-xs" data-key-code="F4">F4</kbd> Sampler</span>
+      <span class="keybar-group"><strong class="txt-magenta">DECK B:</strong> <kbd class="keycap keycap-xs" data-key-code="KeyP">P</kbd> Play · <kbd class="keycap keycap-xs" data-key-code="Semicolon">;</kbd> Cue · <kbd class="keycap keycap-xs" data-key-code="KeyY">Y</kbd><kbd class="keycap keycap-xs" data-key-code="KeyU">U</kbd><kbd class="keycap keycap-xs" data-key-code="KeyI">I</kbd><kbd class="keycap keycap-xs" data-key-code="KeyO">O</kbd> FX · <kbd class="keycap keycap-xs" data-key-code="KeyN">N</kbd><kbd class="keycap keycap-xs" data-key-code="KeyM">M</kbd><kbd class="keycap keycap-xs" data-key-code="Comma">,</kbd> Kill</span>
     `;
     return bar;
   }
@@ -1239,7 +1665,7 @@ export class ConsoleView {
 
     const head = document.createElement("div");
     head.className = "help-modal-header";
-    head.innerHTML = `<div><h2>INSTANT DJ — KEYBOARD GUIDE</h2><p>物理キー位置バインド対応 (JIS / US / 日本語IME 共通)</p></div>`;
+    head.innerHTML = `<div><h2>INSTANT DJ — KEYBOARD GUIDE</h2><p>物理キー位置バインド対応 (JIS / US / 日本語IME 共通) · 波形を右クリック / Shift+クリックで Main Cue 設定</p></div>`;
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "btn btn-ghost";
@@ -1253,7 +1679,7 @@ export class ConsoleView {
     const groups: Array<{ key: "deckA" | "mixer" | "deckB"; title: string; accentClass: string }> =
       [
         { key: "deckA", title: "DECK A (Left Hand)", accentClass: "txt-cyan" },
-        { key: "mixer", title: "MIXER & TRANSITIONS", accentClass: "txt-amber" },
+        { key: "mixer", title: "MIXER, SAMPLER & TRANSITIONS", accentClass: "txt-amber" },
         { key: "deckB", title: "DECK B (Right Hand)", accentClass: "txt-magenta" },
       ];
 
@@ -1385,7 +1811,7 @@ export class ConsoleView {
   private updateBanner(): void {
     if (this.tracksReady) {
       this.statusBannerEl.textContent =
-        "Tracks Ready! Press Q (Play A) · P (Play B) · Space (Auto Transition) · ? (Key Guide)";
+        "Tracks Ready! Press Q/P (Play) · A/; (CDJ Cue) · Space (Auto Mix) · F1-F4 (Sampler) · ? (Guide)";
     }
   }
 }

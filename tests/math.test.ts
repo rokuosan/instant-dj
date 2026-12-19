@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import {
   clamp,
+  computeBeatJumpPosition,
   computeBeatLoopBounds,
   computeBiPolarFilter,
   computeCrossfaderGains,
@@ -8,7 +9,12 @@ import {
   computeEqGainDb,
   computePhaseAlignedPosition,
   computeSyncPitchPercent,
+  computeTapBpm,
+  dbToLinearGain,
+  doubleLoopBeats,
   formatTime,
+  halveLoopBeats,
+  quantizeToBeat,
 } from "../src/audio/math.ts";
 
 describe("DSP & DJ math helpers", () => {
@@ -17,6 +23,13 @@ describe("DSP & DJ math helpers", () => {
     expect(clamp(-3, 0, 10)).toBe(0);
     expect(clamp(15, 0, 10)).toBe(10);
     expect(clamp(Number.NaN, 0, 10)).toBe(0);
+  });
+
+  test("dbToLinearGain converts dB to linear amplitude cleanly", () => {
+    expect(dbToLinearGain(0)).toBeCloseTo(1, 5);
+    expect(dbToLinearGain(6)).toBeCloseTo(1.995, 2);
+    expect(dbToLinearGain(-6)).toBeCloseTo(0.501, 2);
+    expect(dbToLinearGain(-12)).toBeCloseTo(0.251, 2);
   });
 
   test("computeCrossfaderGains equal-power smooth curve preserves power", () => {
@@ -85,16 +98,40 @@ describe("DSP & DJ math helpers", () => {
     expect(computeSyncPitchPercent(128, 124)).toBeCloseTo((124 / 128 - 1) * 100, 5);
     expect(computeSyncPitchPercent(100, 150)).toBe(12);
     expect(computeSyncPitchPercent(150, 100)).toBe(-12);
+    expect(computeSyncPitchPercent(100, 150, 50)).toBe(50);
   });
 
   test("computePhaseAlignedPosition aligns beat phase within half beat", () => {
-    // Beat duration 0.5s; current at 1.1s (phase 0.2), target phase 0.4 -> moves +0.1s to 1.2s
     const aligned = computePhaseAlignedPosition(1.1, 0.5, 0.4, 30);
     expect(aligned).toBeCloseTo(1.2, 5);
   });
 
+  test("quantizeToBeat snaps to nearest beat boundary", () => {
+    // 120 BPM => 0.5s beat
+    expect(quantizeToBeat(1.18, 120, 0, 30)).toBeCloseTo(1.0, 5);
+    expect(quantizeToBeat(1.32, 120, 0, 30)).toBeCloseTo(1.5, 5);
+    expect(quantizeToBeat(1.12, 120, 0.1, 30)).toBeCloseTo(1.1, 5);
+  });
+
+  test("computeBeatJumpPosition jumps and wraps cleanly inside track duration", () => {
+    expect(computeBeatJumpPosition(2.0, 4, 120, 30)).toBeCloseTo(4.0, 5);
+    expect(computeBeatJumpPosition(0.5, -2, 120, 30)).toBeCloseTo(29.5, 5);
+  });
+
+  test("computeTapBpm computes median BPM from tap intervals", () => {
+    expect(computeTapBpm([0, 500])).toBeNull();
+    expect(computeTapBpm([0, 500, 1000, 1500])).toBeCloseTo(120, 1);
+    expect(computeTapBpm([0, 469, 938, 1406])).toBeCloseTo(128, 0);
+  });
+
+  test("halveLoopBeats and doubleLoopBeats clamp along beat ladder", () => {
+    expect(halveLoopBeats(4)).toBe(2);
+    expect(halveLoopBeats(0.25)).toBe(0.25);
+    expect(doubleLoopBeats(4)).toBe(8);
+    expect(doubleLoopBeats(16)).toBe(16);
+  });
+
   test("computeBeatLoopBounds snaps to beat boundary and clamps to duration", () => {
-    // 120 BPM => 0.5s per beat. Position 1.3s snaps to beat 2 (1.0s), 4 beats = 2.0s => [1.0, 3.0]
     const bounds = computeBeatLoopBounds(1.3, 120, 0, 4, 20);
     expect(bounds.start).toBeCloseTo(1.0, 5);
     expect(bounds.end).toBeCloseTo(3.0, 5);

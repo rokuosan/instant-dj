@@ -1,5 +1,6 @@
 import type { DJEngine } from "../audio/dj-engine.ts";
-import type { DeckId, EqBand, FxId } from "../types/dj.ts";
+import { formatTime } from "../audio/math.ts";
+import type { DeckId, EqBand, FxId, SamplerPadId } from "../types/dj.ts";
 import { BOUND_KEY_CODES } from "./keymap.ts";
 
 export interface KeyboardHudState {
@@ -64,7 +65,7 @@ export class KeyboardController {
       return;
     }
 
-    const xfSpeed = 1.45; // Full -1 -> +1 sweep in ~1.38s
+    const xfSpeed = 1.45;
     if (this.heldCodes.has("ArrowLeft") && !this.heldCodes.has("ArrowRight")) {
       this.engine.adjustCrossfader(-xfSpeed * dtSeconds);
     } else if (this.heldCodes.has("ArrowRight") && !this.heldCodes.has("ArrowLeft")) {
@@ -131,7 +132,6 @@ export class KeyboardController {
       return;
     }
 
-    // Prevent browser scroll on Space / Arrow keys / Quick Find on Slash
     e.preventDefault();
 
     this.callbacks.onUserInteract();
@@ -147,43 +147,50 @@ export class KeyboardController {
       return;
     }
 
-    this.dispatchDiscrete(e.code, e.shiftKey);
+    this.dispatchDiscrete(e.code, e.shiftKey, e.altKey);
   }
 
   private onKeyUp(e: KeyboardEvent): void {
+    if (e.code === "KeyA") {
+      this.engine.getDeck("A").cueRelease();
+    } else if (e.code === "Semicolon") {
+      this.engine.getDeck("B").cueRelease();
+    }
+
     if (this.heldCodes.delete(e.code)) {
       this.callbacks.onHudUpdate(this.getHudState());
     }
   }
 
   private onBlur(): void {
+    this.engine.getDeck("A").cueRelease();
+    this.engine.getDeck("B").cueRelease();
     if (this.heldCodes.size > 0) {
       this.heldCodes.clear();
       this.callbacks.onHudUpdate(this.getHudState());
     }
   }
 
-  private dispatchDiscrete(code: string, shift: boolean): void {
+  private dispatchDiscrete(code: string, shift: boolean, alt: boolean): void {
     switch (code) {
       // --- Deck A ---
       case "KeyQ":
         this.toggleDeckPlay("A");
         break;
       case "KeyA":
-        this.engine.getDeck("A").triggerCue();
-        this.emitAction("DECK A · CUE");
+        this.handleMainCue("A", shift);
         break;
       case "Digit1":
-        this.handleHotCue("A", 0, shift);
+        this.handleHotCue("A", 0, shift, alt);
         break;
       case "Digit2":
-        this.handleHotCue("A", 1, shift);
+        this.handleHotCue("A", 1, shift, alt);
         break;
       case "Digit3":
-        this.handleHotCue("A", 2, shift);
+        this.handleHotCue("A", 2, shift, alt);
         break;
       case "Digit4":
-        this.handleHotCue("A", 3, shift);
+        this.handleHotCue("A", 3, shift, alt);
         break;
       case "Digit5":
         this.engine.syncDeck("A");
@@ -234,20 +241,19 @@ export class KeyboardController {
         this.toggleDeckPlay("B");
         break;
       case "Semicolon":
-        this.engine.getDeck("B").triggerCue();
-        this.emitAction("DECK B · CUE");
+        this.handleMainCue("B", shift);
         break;
       case "Digit7":
-        this.handleHotCue("B", 0, shift);
+        this.handleHotCue("B", 0, shift, alt);
         break;
       case "Digit8":
-        this.handleHotCue("B", 1, shift);
+        this.handleHotCue("B", 1, shift, alt);
         break;
       case "Digit9":
-        this.handleHotCue("B", 2, shift);
+        this.handleHotCue("B", 2, shift, alt);
         break;
       case "Digit0":
-        this.handleHotCue("B", 3, shift);
+        this.handleHotCue("B", 3, shift, alt);
         break;
       case "Digit6":
         this.engine.syncDeck("B");
@@ -293,7 +299,7 @@ export class KeyboardController {
         break;
       }
 
-      // --- Mixer & Transitions ---
+      // --- Mixer, Sampler & Transitions ---
       case "ArrowLeft":
         if (shift) {
           this.engine.setCrossfader(-1);
@@ -334,11 +340,28 @@ export class KeyboardController {
         this.emitAction(`TRANSITION STYLE · ${style.toUpperCase()}`);
         break;
       }
+      case "F1":
+        this.fireSampler("airhorn");
+        break;
+      case "F2":
+        this.fireSampler("siren");
+        break;
+      case "F3":
+        this.fireSampler("impact");
+        break;
+      case "F4":
+        this.fireSampler("riser");
+        break;
       case "Slash":
         this.callbacks.onToggleHelp();
         this.emitAction("KEYBOARD GUIDE");
         break;
     }
+  }
+
+  private fireSampler(pad: SamplerPadId): void {
+    const ok = this.engine.triggerSampler(pad);
+    this.emitAction(ok ? `SAMPLER · ${pad.toUpperCase()}` : "SAMPLER · INITIALIZING…");
   }
 
   private toggleDeckPlay(id: DeckId): void {
@@ -348,15 +371,43 @@ export class KeyboardController {
     this.emitAction(`DECK ${id} · ${playing ? "PLAY" : "PAUSE"}`);
   }
 
-  private handleHotCue(id: DeckId, index: 0 | 1 | 2 | 3, shift: boolean): void {
+  private handleMainCue(id: DeckId, shift: boolean): void {
     const deck = this.engine.getDeck(id);
     if (shift) {
-      deck.setHotCue(index);
-      this.emitAction(`DECK ${id} · SAVED HOT CUE ${index + 1}`);
-    } else {
-      deck.triggerHotCue(index);
-      this.emitAction(`DECK ${id} · HOT CUE ${index + 1}`);
+      const t = deck.setMainCue();
+      this.emitAction(`DECK ${id} · MAIN CUE SET ${formatTime(t)}`);
+      return;
     }
+    const action = deck.cuePress();
+    if (action === "set") {
+      this.emitAction(`DECK ${id} · MAIN CUE SET ${formatTime(deck.getSnapshot().mainCueTime)}`);
+    } else if (action === "preview") {
+      this.emitAction(`DECK ${id} · CUE PREVIEW`);
+    } else {
+      this.emitAction(`DECK ${id} · RETURN TO CUE`);
+    }
+  }
+
+  private handleHotCue(id: DeckId, index: 0 | 1 | 2 | 3, shift: boolean, alt: boolean): void {
+    const deck = this.engine.getDeck(id);
+    if (alt) {
+      deck.clearHotCue(index);
+      this.emitAction(`DECK ${id} · CLEARED HOT CUE ${index + 1}`);
+      return;
+    }
+    if (shift) {
+      const cue = deck.setHotCue(index);
+      this.emitAction(
+        `DECK ${id} · SAVED HOT CUE ${index + 1} (${formatTime(cue?.time ?? 0).slice(0, 5)})`,
+      );
+      return;
+    }
+    const result = deck.triggerHotCue(index);
+    this.emitAction(
+      result === "set"
+        ? `DECK ${id} · SET HOT CUE ${index + 1}`
+        : `DECK ${id} · HOT CUE ${index + 1}`,
+    );
   }
 
   private handleFxToggle(id: DeckId, fx: FxId): void {
