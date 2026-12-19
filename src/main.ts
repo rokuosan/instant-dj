@@ -2,6 +2,7 @@ import "./styles/console.css";
 import { DJEngine } from "./audio/dj-engine.ts";
 import { KeyboardController } from "./keyboard/controller.ts";
 import { TrackLibrary } from "./tracks/library.ts";
+import { createDefaultTrackStorage } from "./tracks/storage.ts";
 import { synthesizeBuiltInTracks } from "./tracks/synthesizer.ts";
 import { ConsoleView } from "./ui/console-view.ts";
 
@@ -12,7 +13,7 @@ async function bootstrap(): Promise<void> {
   }
 
   const engine = new DJEngine();
-  const library = new TrackLibrary();
+  const library = new TrackLibrary(createDefaultTrackStorage());
   let interacted = false;
 
   const markInteracted = (): void => {
@@ -49,9 +50,12 @@ async function bootstrap(): Promise<void> {
   };
   requestAnimationFrame(frame);
 
-  // Synthesize the two built-in harmonically compatible tracks offline
+  // Synthesize built-in tracks and restore saved local tracks from IndexedDB in parallel
   try {
-    const [trackA, trackB] = await synthesizeBuiltInTracks();
+    const [[trackA, trackB], restoredCount] = await Promise.all([
+      synthesizeBuiltInTracks(),
+      library.hydrateFromStorage(),
+    ]);
     library.registerBuiltIn(trackA);
     library.registerBuiltIn(trackB);
     engine.loadTrack("A", trackA);
@@ -59,7 +63,11 @@ async function bootstrap(): Promise<void> {
     view.setTrackWaveform("A", trackA);
     view.setTrackWaveform("B", trackB);
     view.setTracksReady(true);
-    keyboardController.emitAction("TRACKS READY · Q PLAY A · P PLAY B · SPACE AUTO MIX");
+    keyboardController.emitAction(
+      restoredCount > 0
+        ? `TRACKS READY · 保存済み ${restoredCount}曲を復元しました`
+        : "TRACKS READY · Q PLAY A · P PLAY B · SPACE AUTO MIX",
+    );
   } catch (err) {
     console.error("Failed to synthesize built-in tracks:", err);
     keyboardController.emitAction("TRACK SYNTHESIS ERROR — DROP LOCAL AUDIO FILES");

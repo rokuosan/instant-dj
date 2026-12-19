@@ -6,6 +6,11 @@ import {
   isSupportedAudioFile,
 } from "../src/tracks/file-loader.ts";
 import { TrackLibrary } from "../src/tracks/library.ts";
+import {
+  parsePersistedTrackRecord,
+  type PersistedTrackRecord,
+  type TrackStorage,
+} from "../src/tracks/storage.ts";
 import type { LoadedTrack } from "../src/types/dj.ts";
 
 function makeFakeBuiltIn(id: string, title: string, bpm: number): LoadedTrack {
@@ -38,6 +43,43 @@ function makeFakeFile(name: string, size: number, type = "", lastModified = 1000
   const file = new File([bytes], name, { type, lastModified });
   Object.defineProperty(file, "size", { value: size });
   return file;
+}
+
+class MemoryTrackStorage implements TrackStorage {
+  public readonly records = new Map<string, PersistedTrackRecord>();
+  public deletedIds: string[] = [];
+  public clearedCount = 0;
+  public throwQuotaOnPut = false;
+
+  public async list(): Promise<readonly PersistedTrackRecord[]> {
+    return Array.from(this.records.values()).sort((a, b) => a.savedAt - b.savedAt);
+  }
+
+  public async put(record: PersistedTrackRecord): Promise<void> {
+    if (this.throwQuotaOnPut) {
+      const err = new Error("Storage quota exceeded");
+      err.name = "QuotaExceededError";
+      throw err;
+    }
+    this.records.set(record.id, record);
+  }
+
+  public async updateMetadata(id: string, patch: { bpm: number; duration: number }): Promise<void> {
+    const existing = this.records.get(id);
+    if (existing) {
+      this.records.set(id, { ...existing, bpm: patch.bpm, duration: patch.duration });
+    }
+  }
+
+  public async delete(id: string): Promise<void> {
+    this.deletedIds.push(id);
+    this.records.delete(id);
+  }
+
+  public async clear(): Promise<void> {
+    this.clearedCount++;
+    this.records.clear();
+  }
 }
 
 describe("Local audio file helpers", () => {
@@ -73,7 +115,32 @@ describe("Local audio file helpers", () => {
   });
 });
 
-describe("TrackLibrary crate store", () => {
+describe("Track persistence boundary validation", () => {
+  test("parsePersistedTrackRecord validates legitimate records and rejects invalid shapes", () => {
+    const valid = {
+      id: "local-1",
+      fingerprint: "a.mp3::100::1",
+      name: "a.mp3",
+      type: "audio/mpeg",
+      size: 100,
+      lastModified: 1,
+      title: "a",
+      format: "MP3",
+      bpm: 124.5,
+      duration: 180,
+      savedAt: 999,
+      blob: new Blob(["abc"], { type: "audio/mpeg" }),
+    };
+
+    expect(parsePersistedTrackRecord(valid)).not.toBeNull();
+    expect(parsePersistedTrackRecord(null)).toBeNull();
+    expect(parsePersistedTrackRecord({ ...valid, id: "" })).toBeNull();
+    expect(parsePersistedTrackRecord({ ...valid, blob: "not-a-blob" })).toBeNull();
+    expect(parsePersistedTrackRecord({ ...valid, size: -1 })).toBeNull();
+  });
+});
+
+describe("TrackLibrary crate store & persistence", () => {
   test("registers built-in tracks idempotently and protects them from removal", () => {
     const library = new TrackLibrary();
     const builtIn = makeFakeBuiltIn("neon-horizon", "NEON HORIZON", 124);
@@ -97,7 +164,7 @@ describe("TrackLibrary crate store", () => {
 
     const firstResult = library.addLocalFiles([song1, song1Dup, song2, ignored]);
     expect(firstResult.added.length).toBe(2);
-    expect(firstResult.entries.length).toBe(3); // includes matched duplicate reference
+    expect(firstResult.entries.length).toBe(3);
     expect(firstResult.skippedCount).toBe(1);
     expect(library.getEntries().length).toBe(3);
 
@@ -110,6 +177,70 @@ describe("TrackLibrary crate store", () => {
     if (addedLocalId) {
       expect(library.removeLocalEntry(addedLocalId)).toBe(true);
       expect(library.getEntries().length).toBe(2);
+    }
+  });
+
+  test("persists added files, hydrates them into a fresh library keeping built-ins first, and supports remove/clear", async () => {
+    const storage = new MemoryTrackStorage();
+    const lib1 = new TrackLibrary(storage);
+    const file = makeFakeFile("Night Drive.mp3", 2_500_000, "audio/mpeg", 42);
+
+    const addRes = lib1.addLocalFiles([file]);
+    const persistRes = await addRes.persistPromise;
+    expect(persistRes.savedCount).toBe(1);
+    expect(persistRes.quotaExceeded).toBe(false);
+    expect(lib1.getStorageStats().savedCount).toBe(1);
+
+    const id = addRes.added[0]!.id;
+    await storage.updateMetadata(id, { bpm: 126.5, duration: 215 });
+
+    // Hydrate into a fresh TrackLibrary before built-ins are registered
+    const lib2 = new TrackLibrary(storage);
+    const restored = await lib2.hydrateFromStorage();
+    expect(restored).toBe(1);
+
+    lib2.registerBuiltIn(makeFakeBuiltIn("neon-horizon", "NEON HORIZON", 124));
+    const entries = lib2.getEntries();
+    expect(entries.length).toBe(2);
+    expect(entries[0]?.kind).toBe("builtin");
+    expect(entries[1]?.kind).toBe("local");
+    if (entries[1]?.kind === "local") {
+      expect(entries[1].saved).toBe(true);
+      expect(entries[1].bpm).toBe(126.5);
+      expect(entries[1].duration).toBe(215);
+      expect(entries[1].file).toBeInstanceOf(File);
+    }
+
+    // Clear removes only local entries and calls storage.clear()
+    const cleared = await lib2.clearLocalEntries();
+    expect(cleared).toBe(1);
+    expect(storage.clearedCount).toBe(1);
+    expect(lib2.getEntries().map((e) => e.id)).toEqual(["neon-horizon"]);
+  });
+
+  test("delete removes entry from storage and QuotaExceededError keeps track playable in memory", async () => {
+    const storage = new MemoryTrackStorage();
+    const lib = new TrackLibrary(storage);
+
+    const okFile = makeFakeFile("ok.mp3", 1000, "audio/mpeg", 1);
+    const res1 = lib.addLocalFiles([okFile]);
+    await res1.persistPromise;
+    const okId = res1.added[0]!.id;
+
+    expect(lib.removeLocalEntry(okId)).toBe(true);
+    expect(storage.deletedIds).toEqual([okId]);
+
+    storage.throwQuotaOnPut = true;
+    const bigFile = makeFakeFile("huge.flac", 90_000_000, "audio/flac", 2);
+    const res2 = lib.addLocalFiles([bigFile]);
+    const persistRes = await res2.persistPromise;
+    expect(persistRes.quotaExceeded).toBe(true);
+    expect(persistRes.savedCount).toBe(0);
+
+    const storedEntry = lib.getById(res2.added[0]!.id);
+    expect(storedEntry?.kind).toBe("local");
+    if (storedEntry?.kind === "local") {
+      expect(storedEntry.saved).toBe(false);
     }
   });
 });

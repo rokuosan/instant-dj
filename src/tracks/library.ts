@@ -6,6 +6,7 @@ import {
   isSupportedAudioFile,
   loadAudioFile,
 } from "./file-loader.ts";
+import { isQuotaExceededError, type PersistedTrackRecord, type TrackStorage } from "./storage.ts";
 
 export type LocalTrackStatus = "ready" | "decoding" | "error";
 
@@ -27,6 +28,8 @@ export interface LocalLibraryEntry {
   readonly title: string;
   readonly subtitle: string;
   readonly format: string;
+  readonly sizeBytes: number;
+  readonly saved: boolean;
   readonly bpm: number | null;
   readonly duration: number | null;
   readonly camelot: string;
@@ -37,6 +40,19 @@ export interface LocalLibraryEntry {
 
 export type LibraryEntry = BuiltInLibraryEntry | LocalLibraryEntry;
 
+export interface PersistBatchResult {
+  readonly savedCount: number;
+  readonly quotaExceeded: boolean;
+  readonly failedCount: number;
+}
+
+export interface LibraryStorageStats {
+  readonly localCount: number;
+  readonly savedCount: number;
+  readonly savedBytes: number;
+  readonly persistentAvailable: boolean;
+}
+
 const MAX_CACHED_LOCAL_BUFFERS = 6;
 
 function fileFingerprint(file: Pick<File, "name" | "size" | "lastModified">): string {
@@ -44,14 +60,20 @@ function fileFingerprint(file: Pick<File, "name" | "size" | "lastModified">): st
 }
 
 /**
- * In-memory DJ track crate managing built-in tracks and PC-selected local audio files.
+ * DJ track crate managing built-in tracks and PC-selected local audio files,
+ * optionally persisted in browser-local IndexedDB storage.
  */
 export class TrackLibrary {
+  private readonly storage: TrackStorage | null;
   private entries: LibraryEntry[] = [];
   private readonly localFingerprints = new Map<string, string>(); // fingerprint -> entry id
   private readonly decodeOrder: string[] = []; // LRU tracking for cached local AudioBuffers
   private readonly listeners = new Set<() => void>();
   private nextLocalSeq = 1;
+
+  constructor(storage: TrackStorage | null = null) {
+    this.storage = storage;
+  }
 
   public registerBuiltIn(track: LoadedTrack): LibraryEntry {
     const existing = this.entries.find((e) => e.id === track.metadata.id);
@@ -69,19 +91,79 @@ export class TrackLibrary {
       camelot: track.metadata.camelot,
       track,
     };
-    this.entries.push(entry);
+
+    // Keep built-in tracks grouped ahead of restored local entries
+    let insertIdx = 0;
+    while (insertIdx < this.entries.length && this.entries[insertIdx]?.kind === "builtin") {
+      insertIdx++;
+    }
+    this.entries.splice(insertIdx, 0, entry);
     this.notify();
     return entry;
+  }
+
+  public async hydrateFromStorage(): Promise<number> {
+    if (!this.storage) {
+      return 0;
+    }
+
+    try {
+      const records = await this.storage.list();
+      let restoredCount = 0;
+
+      for (const rec of records) {
+        if (
+          this.localFingerprints.has(rec.fingerprint) ||
+          this.entries.some((e) => e.id === rec.id)
+        ) {
+          continue;
+        }
+
+        const file = new File([rec.blob], rec.name, {
+          type: rec.type,
+          lastModified: rec.lastModified,
+        });
+        const entry: LocalLibraryEntry = {
+          kind: "local",
+          id: rec.id,
+          file,
+          title: rec.title,
+          subtitle: `${rec.format} · ${formatFileSize(rec.size)}`,
+          format: rec.format,
+          sizeBytes: rec.size,
+          saved: true,
+          bpm: rec.bpm,
+          duration: rec.duration,
+          camelot: "—",
+          decoded: null,
+          status: "ready",
+          errorMessage: null,
+        };
+
+        this.entries.push(entry);
+        this.localFingerprints.set(rec.fingerprint, rec.id);
+        restoredCount++;
+      }
+
+      if (restoredCount > 0) {
+        this.notify();
+      }
+      return restoredCount;
+    } catch {
+      return 0;
+    }
   }
 
   public addLocalFiles(files: Iterable<File>): {
     added: LibraryEntry[];
     entries: LibraryEntry[];
     skippedCount: number;
+    persistPromise: Promise<PersistBatchResult>;
   } {
-    const added: LibraryEntry[] = [];
+    const added: LocalLibraryEntry[] = [];
     const matched: LibraryEntry[] = [];
     let skippedCount = 0;
+    const baseTime = Date.now();
 
     for (const file of files) {
       if (!isSupportedAudioFile(file)) {
@@ -99,7 +181,7 @@ export class TrackLibrary {
         continue;
       }
 
-      const id = `local-${this.nextLocalSeq++}-${file.size}-${file.lastModified}`;
+      const id = `local-${baseTime}-${this.nextLocalSeq++}-${file.size}-${file.lastModified}`;
       const ext = extractFileExtension(file.name);
       const format = ext ? ext.toUpperCase() : "AUDIO";
       const entry: LocalLibraryEntry = {
@@ -109,6 +191,8 @@ export class TrackLibrary {
         title: extractTrackTitle(file.name),
         subtitle: `${format} · ${formatFileSize(file.size)}`,
         format,
+        sizeBytes: file.size,
+        saved: false,
         bpm: null,
         duration: null,
         camelot: "—",
@@ -127,7 +211,8 @@ export class TrackLibrary {
       this.notify();
     }
 
-    return { added, entries: matched, skippedCount };
+    const persistPromise = this.persistEntries(added, baseTime);
+    return { added, entries: matched, skippedCount, persistPromise };
   }
 
   public removeLocalEntry(id: string): boolean {
@@ -144,7 +229,49 @@ export class TrackLibrary {
     this.localFingerprints.delete(fileFingerprint(target.file));
     this.removeFromDecodeOrder(id);
     this.notify();
+
+    if (this.storage) {
+      void this.storage.delete(id).catch(() => undefined);
+    }
     return true;
+  }
+
+  public async clearLocalEntries(): Promise<number> {
+    const removedIds = this.entries.filter((e) => e.kind === "local").map((e) => e.id);
+    if (removedIds.length === 0) {
+      return 0;
+    }
+
+    this.entries = this.entries.filter((e) => e.kind === "builtin");
+    this.localFingerprints.clear();
+    this.decodeOrder.length = 0;
+    this.notify();
+
+    if (this.storage) {
+      await this.storage.clear().catch(() => undefined);
+    }
+    return removedIds.length;
+  }
+
+  public getStorageStats(): LibraryStorageStats {
+    let localCount = 0;
+    let savedCount = 0;
+    let savedBytes = 0;
+    for (const entry of this.entries) {
+      if (entry.kind === "local") {
+        localCount++;
+        if (entry.saved) {
+          savedCount++;
+          savedBytes += entry.sizeBytes;
+        }
+      }
+    }
+    return {
+      localCount,
+      savedCount,
+      savedBytes,
+      persistentAvailable: this.storage !== null,
+    };
   }
 
   public getEntries(query?: string): readonly LibraryEntry[] {
@@ -201,6 +328,15 @@ export class TrackLibrary {
       }));
       this.touchDecodeOrder(id);
       this.evictOldBuffers(protectedIds);
+
+      if (this.storage) {
+        void this.storage
+          .updateMetadata(id, {
+            bpm: loaded.metadata.bpm,
+            duration: loaded.metadata.duration,
+          })
+          .catch(() => undefined);
+      }
       return loaded;
     } catch (error) {
       const message =
@@ -219,6 +355,56 @@ export class TrackLibrary {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  private async persistEntries(
+    added: readonly LocalLibraryEntry[],
+    baseTime: number,
+  ): Promise<PersistBatchResult> {
+    if (!this.storage || added.length === 0) {
+      return { savedCount: 0, quotaExceeded: false, failedCount: 0 };
+    }
+
+    let savedCount = 0;
+    let quotaExceeded = false;
+    let failedCount = 0;
+
+    for (let i = 0; i < added.length; i++) {
+      const entry = added[i];
+      if (!entry) continue;
+
+      const record: PersistedTrackRecord = {
+        id: entry.id,
+        fingerprint: fileFingerprint(entry.file),
+        name: entry.file.name,
+        type: entry.file.type,
+        size: entry.file.size,
+        lastModified: entry.file.lastModified,
+        title: entry.title,
+        format: entry.format,
+        bpm: entry.bpm,
+        duration: entry.duration,
+        savedAt: baseTime + i,
+        blob: entry.file,
+      };
+
+      try {
+        await this.storage.put(record);
+        // Only mark saved if the entry wasn't removed while persisting
+        if (this.entries.some((e) => e.id === entry.id)) {
+          this.replaceLocalEntry(entry.id, (cur) => ({ ...cur, saved: true }));
+          savedCount++;
+        }
+      } catch (error) {
+        if (isQuotaExceededError(error)) {
+          quotaExceeded = true;
+        } else {
+          failedCount++;
+        }
+      }
+    }
+
+    return { savedCount, quotaExceeded, failedCount };
   }
 
   private replaceLocalEntry(

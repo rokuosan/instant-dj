@@ -2,7 +2,7 @@ import type { DJEngine } from "../audio/dj-engine.ts";
 import { formatTime } from "../audio/math.ts";
 import { KEY_BINDINGS, type KeyboardHudState } from "../keyboard/index.ts";
 import { AUDIO_ACCEPT_ATTR } from "../tracks/file-loader.ts";
-import type { LibraryEntry, TrackLibrary } from "../tracks/library.ts";
+import type { LibraryEntry, PersistBatchResult, TrackLibrary } from "../tracks/library.ts";
 import type {
   DeckId,
   DeckState,
@@ -288,8 +288,13 @@ export class ConsoleView {
       onLoadToDeck: (entryId, deckId, autoPlay) => {
         void this.loadLibraryEntryToDeck(entryId, deckId, autoPlay);
       },
-      onFilesAdded: (added, skippedCount) => {
-        this.announceAddedFiles(added, skippedCount);
+      onFilesAdded: (added, skippedCount, persistPromise) => {
+        this.announceAddedFiles(added, skippedCount, persistPromise);
+      },
+      onClearedSaved: (removedCount) => {
+        if (removedCount > 0) {
+          this.onActionToast(`LIBRARY · 保存済みローカル曲 (${removedCount}曲) を削除しました`);
+        }
       },
       onInteract: () => this.interact(),
     });
@@ -1284,17 +1289,27 @@ export class ConsoleView {
 
   private async importTrackFilesForDeck(id: DeckId, files: readonly File[]): Promise<void> {
     this.interact();
-    const { added, entries, skippedCount } = this.library.addLocalFiles(files);
+    const { added, entries, skippedCount, persistPromise } = this.library.addLocalFiles(files);
     const first = entries[0];
     if (!first) {
-      this.announceAddedFiles(added, skippedCount);
+      this.announceAddedFiles(added, skippedCount, persistPromise);
       return;
     }
     await this.loadLibraryEntryToDeck(first.id, id, this.libraryPanel.isAutoPlayEnabled());
-    if (added.length > 1 || skippedCount > 0) {
-      this.onActionToast(
-        `DECK ${id} · ${first.title} (+${Math.max(0, added.length - 1)}曲をライブラリに追加${skippedCount > 0 ? ` / ${skippedCount}件スキップ` : ""})`,
-      );
+    if (added.length > 0) {
+      const result = await persistPromise;
+      const saveNote = result.quotaExceeded
+        ? " · 保存容量上限のため一部は一時読込"
+        : result.savedCount > 0
+          ? " · ブラウザに保存済"
+          : "";
+      if (added.length > 1 || skippedCount > 0 || saveNote) {
+        this.onActionToast(
+          `DECK ${id} · ${first.title}${added.length > 1 ? ` (+${added.length - 1}曲追加)` : ""}${skippedCount > 0 ? ` / 非対応${skippedCount}件スキップ` : ""}${saveNote}`,
+        );
+      }
+    } else if (skippedCount > 0) {
+      this.onActionToast(`DECK ${id} · ${first.title} (非対応${skippedCount}件スキップ)`);
     }
   }
 
@@ -1336,10 +1351,25 @@ export class ConsoleView {
     }
   }
 
-  private announceAddedFiles(added: readonly LibraryEntry[], skippedCount: number): void {
+  private announceAddedFiles(
+    added: readonly LibraryEntry[],
+    skippedCount: number,
+    persistPromise: Promise<PersistBatchResult>,
+  ): void {
     if (added.length > 0) {
       const extra = skippedCount > 0 ? ` (非対応 ${skippedCount}件スキップ)` : "";
       this.onActionToast(`LIBRARY · ${added.length}曲を追加しました${extra}`);
+      void persistPromise.then((result) => {
+        if (result.quotaExceeded) {
+          this.onActionToast(
+            `保存容量上限のため一部は一時読込のみ (${result.savedCount}/${added.length}曲保存)`,
+          );
+        } else if (result.savedCount > 0) {
+          this.onActionToast(
+            `LIBRARY · ${result.savedCount}曲をブラウザに保存しました (リロード後も復元)`,
+          );
+        }
+      });
     } else if (skippedCount > 0) {
       this.onActionToast(`非対応ファイルのためスキップしました (${skippedCount}件)`);
     } else {

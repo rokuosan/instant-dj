@@ -1084,6 +1084,55 @@ body {
   border-radius: 999px;
 }
 
+.library-saved-pill {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--green);
+  background: rgba(44, 229, 155, 0.12);
+  border: 1px solid rgba(44, 229, 155, 0.35);
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+.library-saved-pill[hidden],
+.btn-clear-saved[hidden] {
+  display: none;
+}
+
+.btn-clear-saved {
+  color: var(--text-secondary);
+}
+
+.btn-clear-saved:hover {
+  color: var(--red);
+  border-color: rgba(255, 59, 92, 0.45);
+}
+
+.library-save-tag {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  vertical-align: middle;
+}
+
+.library-save-tag.is-saved {
+  color: var(--green);
+  background: rgba(44, 229, 155, 0.12);
+  border: 1px solid rgba(44, 229, 155, 0.3);
+}
+
+.library-save-tag.is-temp {
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border-hairline);
+}
+
 .library-controls {
   display: flex;
   align-items: center;

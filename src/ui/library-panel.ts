@@ -1,13 +1,19 @@
 import { formatTime } from "../audio/math.ts";
 import { AUDIO_ACCEPT_ATTR } from "../tracks/file-loader.ts";
-import type { LibraryEntry, TrackLibrary } from "../tracks/library.ts";
+import { formatFileSize } from "../tracks/file-loader.ts";
+import type { LibraryEntry, PersistBatchResult, TrackLibrary } from "../tracks/library.ts";
 import type { DeckId } from "../types/dj.ts";
 
 export const LIBRARY_DRAG_MIME = "application/x-instant-dj-track-id";
 
 export interface LibraryPanelCallbacks {
   readonly onLoadToDeck: (entryId: string, deckId: DeckId, autoPlay: boolean) => void;
-  readonly onFilesAdded: (added: readonly LibraryEntry[], skippedCount: number) => void;
+  readonly onFilesAdded: (
+    added: readonly LibraryEntry[],
+    skippedCount: number,
+    persistPromise: Promise<PersistBatchResult>,
+  ) => void;
+  readonly onClearedSaved?: (removedCount: number) => void;
   readonly onInteract: () => void;
 }
 
@@ -21,6 +27,8 @@ export class LibraryPanel {
   private readonly library: TrackLibrary;
   private readonly callbacks: LibraryPanelCallbacks;
   private readonly countEl: HTMLElement;
+  private readonly savedPillEl: HTMLElement;
+  private readonly clearSavedBtn: HTMLButtonElement;
   private readonly searchInput: HTMLInputElement;
   private readonly autoPlayCheckbox: HTMLInputElement;
   private readonly fileInput: HTMLInputElement;
@@ -51,7 +59,12 @@ export class LibraryPanel {
     titleLabel.textContent = "MUSIC LIBRARY";
     this.countEl = document.createElement("span");
     this.countEl.className = "library-count-pill";
-    titleGroup.append(titleLabel, this.countEl);
+    this.savedPillEl = document.createElement("span");
+    this.savedPillEl.className = "library-saved-pill";
+    this.savedPillEl.hidden = true;
+    this.savedPillEl.title =
+      "取り込んだ曲はブラウザ内の IndexedDB に保存され、リロード後も自動で復元されます（サーバーには送信されません）";
+    titleGroup.append(titleLabel, this.countEl, this.savedPillEl);
 
     const controlsGroup = document.createElement("div");
     controlsGroup.className = "library-controls";
@@ -118,6 +131,22 @@ export class LibraryPanel {
       this.folderInput.click();
     });
 
+    this.clearSavedBtn = document.createElement("button");
+    this.clearSavedBtn.type = "button";
+    this.clearSavedBtn.className = "btn btn-xs btn-ghost btn-clear-saved";
+    this.clearSavedBtn.textContent = "保存曲クリア";
+    this.clearSavedBtn.hidden = true;
+    this.clearSavedBtn.title = "ブラウザに保存したローカル曲をすべて削除";
+    this.clearSavedBtn.addEventListener("click", () => {
+      if (!window.confirm("ブラウザに保存したローカル曲をすべて削除しますか？")) {
+        return;
+      }
+      this.callbacks.onInteract();
+      void this.library.clearLocalEntries().then((removed) => {
+        this.callbacks.onClearedSaved?.(removed);
+      });
+    });
+
     this.toggleBtn = document.createElement("button");
     this.toggleBtn.type = "button";
     this.toggleBtn.className = "btn btn-xs btn-ghost";
@@ -129,6 +158,7 @@ export class LibraryPanel {
       autoPlayLabel,
       addFilesBtn,
       addFolderBtn,
+      this.clearSavedBtn,
       this.toggleBtn,
       this.fileInput,
       this.folderInput,
@@ -195,8 +225,10 @@ export class LibraryPanel {
 
   private handleIncomingFiles(fileList: FileList): void {
     this.callbacks.onInteract();
-    const { added, skippedCount } = this.library.addLocalFiles(Array.from(fileList));
-    this.callbacks.onFilesAdded(added, skippedCount);
+    const { added, skippedCount, persistPromise } = this.library.addLocalFiles(
+      Array.from(fileList),
+    );
+    this.callbacks.onFilesAdded(added, skippedCount, persistPromise);
   }
 
   private renderList(): void {
@@ -204,6 +236,13 @@ export class LibraryPanel {
     const entries = this.library.getEntries(this.searchInput.value);
     this.countEl.textContent =
       entries.length === allCount ? `${allCount} TRACKS` : `${entries.length} / ${allCount} TRACKS`;
+
+    const stats = this.library.getStorageStats();
+    this.savedPillEl.hidden = stats.savedCount === 0;
+    if (stats.savedCount > 0) {
+      this.savedPillEl.textContent = `保存済み ${stats.savedCount}曲 · ${formatFileSize(stats.savedBytes)}`;
+    }
+    this.clearSavedBtn.hidden = stats.localCount === 0;
 
     this.listEl.innerHTML = "";
 
@@ -282,6 +321,16 @@ export class LibraryPanel {
       subEl.textContent = entry.errorMessage ?? "読み込みエラー";
     } else {
       subEl.textContent = entry.subtitle;
+    }
+
+    if (entry.kind === "local") {
+      const saveTag = document.createElement("span");
+      saveTag.className = entry.saved ? "library-save-tag is-saved" : "library-save-tag is-temp";
+      saveTag.textContent = entry.saved ? "保存済" : "一時";
+      saveTag.title = entry.saved
+        ? "ブラウザ (IndexedDB) に保存済み"
+        : "このタブでのみ有効（保存中または容量上限）";
+      subEl.append(" ", saveTag);
     }
     info.append(titleEl, subEl);
 
